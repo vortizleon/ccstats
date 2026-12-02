@@ -29,6 +29,10 @@ install -m 644 ccstats-prices.toml "$HOME/.local/bin/ccstats-prices.toml"
 
 The price file must sit next to the script.
 
+---
+
+## Init
+
 Pick **Claude Code**, **Codex**, or **Both**, then restart the selected clients. With `~/.local/bin` on your `PATH`, you can also select directly:
 
 ```sh
@@ -40,6 +44,16 @@ ccstats init both
 Setup keeps existing custom footers unless you pass `--replace`. Add `--guard` to `init claude` or `init both` to prompt on repeated Claude Code shell commands. To update, rerun the installer or pull and repeat the manual install.
 
 The Claude Code setup points directly to ccstats. Its first row shows the model, context percentage, and any five-hour rate limit or prompt-cache expiry reported by Claude Code. The second row shows ccstats usage. To switch from a custom wrapper, run `ccstats init claude --replace`. Existing wrappers can still call `ccstats --statusline` for the usage row.
+
+### What it looks like
+
+The first row shows the time left while the prompt cache is warm.
+
+![Claude Code footer with a warm prompt cache](docs/statusline-cache-warm.png)
+
+After the cache expires, the first row shows it as cold.
+
+![Claude Code footer with a cold prompt cache](docs/statusline-cache-cold.png)
 
 ## Usage
 
