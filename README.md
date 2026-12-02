@@ -6,15 +6,12 @@ Live status lines and local usage reports for Claude Code and Codex.
 
 Requires Python 3.13+. The Codex footer requires a CLI with custom status-line support (tested on 0.173.0).
 
-The installer uses curl. For this private repository, export `CCSTATS_GITHUB_TOKEN` with a [GitHub token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) that has read access to the repository's contents, then run:
+Download and run the installer with curl.
 
 ```sh
-installer="$(mktemp)"
-printf 'Authorization: Bearer %s\nAccept: application/vnd.github.raw+json\n' "$CCSTATS_GITHUB_TOKEN" \
-  | curl -fsSL --header @- --output "$installer" \
-      https://api.github.com/repos/vortizleon/ccstats/contents/install.sh \
-  && sh "$installer"
-rm -f "$installer"
+curl -fsSLo ccstats-install.sh \
+  https://raw.githubusercontent.com/vortizleon/ccstats/main/install.sh \
+  && sh ccstats-install.sh
 ```
 
 This installs `ccstats` and `ccstats-prices.toml` into `~/.local/bin` (override with `CCSTATS_BIN_DIR`, or pick a branch with `CCSTATS_REF`). Then run `ccstats init`.
