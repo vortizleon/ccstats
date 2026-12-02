@@ -61,6 +61,10 @@ After the cache expires, the first row shows it as cold.
 
 ![Claude Code footer with a cold prompt cache](docs/statusline-cache-cold.png)
 
+With a cold cache, the first row also estimates what the next prompt costs, since the whole context is re-written to the cache. The estimate counts only the re-written context, not the next prompt's output or tool results.
+
+![Claude Code footer showing the next prompt cost](docs/statusline-next-prompt.png)
+
 ## Usage
 
 ```sh
@@ -95,7 +99,3 @@ To update prices:
 3. Set `last_verified` to today's date.
 
 Model names match exactly, or with a dated suffix (`-20251001`) or a `[1m]` tag removed. Nothing else is matched, so a new model such as `claude-opus-5-6` stays unpriced until you add it.
-
-With a cold cache, the first row also estimates what the next prompt costs, since the whole context is re-written to the cache. The estimate counts only the re-written context, not the next prompt's output or tool results.
-
-![Claude Code footer showing the next prompt cost](docs/statusline-next-prompt.png)
