@@ -1,0 +1,26 @@
+[package]
+name = "ccstats"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Live status lines and local usage reports for Claude Code, Codex and pi"
+repository = "https://github.com/vortizleon/ccstats-rs"
+readme = "README.md"
+publish = false
+
+[dependencies]
+chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
+clap = { version = "=4.6.10", features = ["derive"] }
+indexmap = "=2.14.2"
+libc = "=0.2.191"
+regex = "=1.13.2"
+serde_json = { version = "=1.0.154", features = ["preserve_order", "float_roundtrip"] }
+toml = { version = "=1.2.3", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
