@@ -4,7 +4,16 @@ Live status lines and local usage reports for Claude Code, Codex and pi.
 
 ## Install and set up
 
-ccstats is a single Rust binary. It needs no Python at runtime.
+ccstats is a single Rust binary for macOS and Linux. It needs no Python at runtime.
+
+Run the installer. It builds from source and copies `ccstats`, `ccstats-prices.toml` and `pi-footer.ts` into `~/.local/bin`:
+
+```sh
+curl -fsSLo ccstats-install.sh https://raw.githubusercontent.com/vortizleon/ccstats/main/install.sh && sh ccstats-install.sh
+ccstats init
+```
+
+Set `CCSTATS_BIN_DIR` to install somewhere else, or `CCSTATS_REF` to build a branch or tag. The installer needs the prerequisites below; it stops with a clear message if one is missing.
 
 ### Prerequisites
 
@@ -22,16 +31,7 @@ Optional, depending on what you use:
 
 Python is not needed to install or run ccstats. The parity tests in `tests/parity/` do need Python 3.13 or newer.
 
-### Install
-
-The quickest route is the installer, which builds from source and copies `ccstats`, `ccstats-prices.toml` and `pi-footer.ts` into `~/.local/bin`:
-
-```sh
-curl -fsSLo ccstats-install.sh https://raw.githubusercontent.com/vortizleon/ccstats/main/install.sh && sh ccstats-install.sh
-ccstats init
-```
-
-Set `CCSTATS_BIN_DIR` to install somewhere else, or `CCSTATS_REF` to build a branch or tag.
+### Manual install
 
 Install with cargo from a clone:
 
