@@ -12,7 +12,7 @@
                          repeats CCSTATS_REPEAT_LIMIT times (default 10) in a session
 
 Claude Code cost: the statusline payload can contain cost.total_cost_usd. Transcripts have no cost,
-so the report estimates it from the token counts and the list prices in PRICE (marked ~).
+so the report estimates it from the token counts and the list prices in ccstats-prices.toml (marked ~).
 Cache writes are priced at the 5-minute rate.
 
 Claude Code token columns come from API usage records, deduplicated by message id.
@@ -51,23 +51,8 @@ SUBCMD = {"kubectl", "git", "twg", "gh", "helm", "docker", "mkdocs", "jq", "curl
 USAGE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 STATE_VERSION = 2  # bump when the per-session state layout changes
 
-# $ per million tokens: input, cache write (5 min), cache read, output. Source: Claude pricing page.
-PRICE = {
-    "claude-fable-5-1": (10, 12.5, 0.25, 50),
-    "claude-fable-5-2": (8, 10, 0.2, 40),
-    "claude-opus-5-5": (4, 5, 0.2, 20),
-    "claude-opus-5": (5, 6.25, 0.5, 25),
-    "claude-opus-4-8": (5, 6.25, 0.5, 25),
-    "claude-opus-4-7": (5, 6.25, 0.5, 25),
-    "claude-opus-4-6": (5, 6.25, 0.5, 25),
-    "claude-opus-4-5": (5, 6.25, 0.5, 25),
-    "claude-sonnet-5-5": (2, 2.5, 0.1, 10),
-    "claude-sonnet-5": (2, 2.5, 0.2, 10),
-    "claude-sonnet-4-6": (3, 3.75, 0.3, 15),
-    "claude-haiku-5-5": (0.1, 0.125, 0.01, 0.5),
-    "claude-haiku-4-5": (1, 1.25, 0.1, 5),
-}
-HAIKU55_LONG = (0.5, 0.625, 0.05, 2.5)  # Haiku 5.5 when the prompt (input + cache) is over 100k tokens
+# Prices live in ccstats-prices.toml next to this script ($ per million tokens). Edit that file, not this one.
+PRICE_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ccstats-prices.toml")
 
 BOLD = DIM = RESET = CYAN = GREEN = YELLOW = RED = MAGENTA = ""
 
@@ -255,24 +240,43 @@ def agents_total(S):
 
 # ---- cost ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=1)
+def load_prices():
+    """Price table from ccstats-prices.toml. A broken file means no prices (report warns), never a crash."""
+    try:
+        with open(PRICE_FILE, "rb") as fh:
+            return tomllib.load(fh)
+    except Exception:
+        return {}
+
+
+def prices_age_days():
+    """Days since last_verified in the price file, or None if missing or unreadable."""
+    try:
+        return (datetime.now() - datetime.strptime(load_prices()["last_verified"], "%Y-%m-%d")).days
+    except Exception:
+        return None
+
+
 def price_for(model):
+    """Exact model id, or the id with a dated suffix (-20251001) or a [1m] tag removed. No loose prefix match:
+    an unknown model such as claude-opus-5-6 returns None so it is reported, not priced as opus-5."""
     if not model:
         return None
-    if model in PRICE:
-        return PRICE[model]
-    for k in sorted(PRICE, key=len, reverse=True):  # dated IDs such as claude-haiku-4-5-20251001
-        if model.startswith(k):
-            return PRICE[k]
-    return None
+    models = load_prices().get("models", {})
+    base = re.sub(r"\[.*\]$", "", model)
+    base = re.sub(r"-\d{8}$", "", base)
+    return models.get(base)
 
 
 def entry_cost(model, inn, cw, cr, out):
     p = price_for(model)
     if p is None:
         return None
-    if model.startswith("claude-haiku-5-5") and inn + cw + cr > 100000:
-        p = HAIKU55_LONG
-    return (inn * p[0] + cw * p[1] + cr * p[2] + out * p[3]) / 1e6
+    tier = p.get("long")
+    if tier and inn + cw + cr > tier["over"]:
+        p = tier
+    return (inn * p["in"] + cw * p["cw"] + cr * p["cr"] + out * p["out"]) / 1e6
 
 
 def usage_cost(rows):
@@ -475,7 +479,11 @@ def report(a):
     table(["SESSION", "COST", "SHARE", "", "CALLS", "TOOLS", "CACHE READ", "OUTPUT", "ID"], rows,
           "lrlrrrrrl")
     if unpriced:
-        print(f"\n{DIM}{unpriced} calls use a model with no price in PRICE and are left out of the cost.{RESET}")
+        print(f"\n{DIM}{unpriced} calls use a model with no price in ccstats-prices.toml and are left out of the cost.{RESET}")
+    stale_days = prices_age_days()
+    if stale_days is None or stale_days > 60:
+        print(f"{DIM}price table: last_verified is {'missing' if stale_days is None else f'{stale_days} days old'}"
+              f" - check ccstats-prices.toml against the Claude pricing page.{RESET}")
     print(f"{DIM}details: ccstats --session <id> · tool and context breakdown per session{RESET}")
 
     for S in sessions[: a.top]:

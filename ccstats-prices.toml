@@ -1,0 +1,86 @@
+# List prices in $ per million tokens, used by ccstats to estimate cost from transcripts.
+# Columns: in = input, cw = cache write (5 min), cr = cache read, out = output.
+# Update: edit the row (or add a model) and set last_verified to today.
+# Source: https://platform.claude.com/docs/en/about-claude/pricing
+# A model missing here is counted as unpriced in the report, never guessed.
+last_verified = "2026-12-02"
+
+[models."claude-fable-5-1"]
+in = 10
+cw = 12.5
+cr = 0.25
+out = 50
+
+[models."claude-fable-5-2"]
+in = 8
+cw = 10
+cr = 0.2
+out = 40
+
+[models."claude-opus-5-5"]
+in = 4
+cw = 5
+cr = 0.2
+out = 20
+
+[models."claude-opus-5"]
+in = 5
+cw = 6.25
+cr = 0.5
+out = 25
+
+[models."claude-opus-4-8"]
+in = 5
+cw = 6.25
+cr = 0.5
+out = 25
+
+[models."claude-opus-4-7"]
+in = 5
+cw = 6.25
+cr = 0.5
+out = 25
+
+[models."claude-opus-4-6"]
+in = 5
+cw = 6.25
+cr = 0.5
+out = 25
+
+[models."claude-opus-4-5"]
+in = 5
+cw = 6.25
+cr = 0.5
+out = 25
+
+[models."claude-sonnet-5-5"]
+in = 2
+cw = 2.5
+cr = 0.1
+out = 10
+
+[models."claude-sonnet-5"]
+in = 2
+cw = 2.5
+cr = 0.2
+out = 10
+
+[models."claude-sonnet-4-6"]
+in = 3
+cw = 3.75
+cr = 0.3
+out = 15
+
+[models."claude-haiku-5-5"]
+in = 0.1
+cw = 0.125
+cr = 0.01
+out = 0.5
+# Prompts (input + cache) over `over` tokens use this tier instead.
+long = { over = 100000, in = 0.5, cw = 0.625, cr = 0.05, out = 2.5 }
+
+[models."claude-haiku-4-5"]
+in = 1
+cw = 1.25
+cr = 0.1
+out = 5
