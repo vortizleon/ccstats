@@ -1,0 +1,1203 @@
+#!/usr/bin/env python3
+"""ccstats - local token and tool usage for Claude Code and Codex.
+
+  ccstats init [claude|codex|both]   configure the live status line
+  ccstats --source claude          Claude Code history, last 24 hours
+  ccstats --source codex           Codex history, last 24 hours
+  ccstats --claude-footer   full Claude Code footer (reads JSON on stdin)
+  ccstats --statusline   Claude Code usage row for custom wrappers (reads JSON on stdin)
+  ccstats --statusline --source codex   print a local Codex session summary
+  ccstats --codex-mcp    serve the live Codex CLI footer over stdio MCP
+  ccstats --guard        PreToolUse hook for Bash: asks you when the same command
+                         repeats CCSTATS_REPEAT_LIMIT times (default 10) in a session
+
+Claude Code cost: the statusline payload can contain cost.total_cost_usd. Transcripts have no cost,
+so the report estimates it from the token counts and the list prices in PRICE (marked ~).
+Cache writes are priced at the 5-minute rate.
+
+Claude Code token columns come from API usage records, deduplicated by message id.
+Columns marked ~ are estimates (chars / 4):
+  ctx~     context loaded: CLAUDE.md/memory files, skill listing, invoked skills,
+           Reads of files under ~/.claude or ~/.agents, MCP instructions, hook output
+  tool~    tool inputs + tool results
+  re-read~ that content x the API calls after it (what it costs to keep it in context)
+
+The Claude Code statusline and guard read transcripts incrementally: each session keeps a byte
+offset and running totals in ~/.claude/cache/ccstats/<session>.json.
+Set NO_COLOR=1 to turn colours off.
+"""
+import argparse, glob, json, os, re, sys, time
+import asyncio
+import shlex
+import shutil
+import subprocess
+import tempfile
+import tomllib
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
+
+ROOT = os.path.expanduser("~/.claude/projects")
+HOME = os.path.expanduser("~")
+CTX_DIRS = (os.path.join(HOME, ".claude"), os.path.join(HOME, ".agents"))
+CACHE = os.path.join(HOME, ".claude", "cache", "ccstats")
+SKIP_SEG = {"cd", "export", "source", "set", "echo", "unset", "mkdir", "true", ":"}
+PREFIX = {"rtk", "bypass", "time", "env", "sudo", "nohup", "command"}
+RUNNERS = {"python", "python3", "bash", "sh", "zsh", "node", "npx", "uv", "uvx", "bunx"}
+SUBCMD = {"kubectl", "git", "twg", "gh", "helm", "docker", "mkdocs", "jq", "curl"}
+USAGE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+STATE_VERSION = 2  # bump when the per-session state layout changes
+
+# $ per million tokens: input, cache write (5 min), cache read, output. Source: Claude pricing page.
+PRICE = {
+    "claude-fable-5-1": (10, 12.5, 0.25, 50),
+    "claude-fable-5-2": (8, 10, 0.2, 40),
+    "claude-opus-5-5": (4, 5, 0.2, 20),
+    "claude-opus-5": (5, 6.25, 0.5, 25),
+    "claude-opus-4-8": (5, 6.25, 0.5, 25),
+    "claude-opus-4-7": (5, 6.25, 0.5, 25),
+    "claude-opus-4-6": (5, 6.25, 0.5, 25),
+    "claude-opus-4-5": (5, 6.25, 0.5, 25),
+    "claude-sonnet-5-5": (2, 2.5, 0.1, 10),
+    "claude-sonnet-5": (2, 2.5, 0.2, 10),
+    "claude-sonnet-4-6": (3, 3.75, 0.3, 15),
+    "claude-haiku-5-5": (0.1, 0.125, 0.01, 0.5),
+    "claude-haiku-4-5": (1, 1.25, 0.1, 5),
+}
+HAIKU55_LONG = (0.5, 0.625, 0.05, 2.5)  # Haiku 5.5 when the prompt (input + cache) is over 100k tokens
+
+BOLD = DIM = RESET = CYAN = GREEN = YELLOW = RED = MAGENTA = ""
+
+
+def use_color(on):
+    global BOLD, DIM, RESET, CYAN, GREEN, YELLOW, RED, MAGENTA
+    f = (lambda c: f"\033[{c}m") if on else (lambda c: "")
+    BOLD, DIM, RESET = f(1), f(2), f(0)
+    CYAN, GREEN, YELLOW, RED, MAGENTA = f(36), f(32), f(33), f(31), f(35)
+
+
+def est(n):
+    return n // 4
+
+
+def rsize(c):
+    """Estimated tokens of a tool result; images count ~1.6k each, not their base64 size."""
+    if isinstance(c, list):
+        return sum(1600 if isinstance(x, dict) and x.get("type") == "image" else rsize(x) for x in c)
+    return est(len(json.dumps(c)))
+
+
+def ts(s):
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def sig(cmd):
+    """Short signature of a shell command, e.g. 'mmdc', 'python3 check_docs.py', 'kubectl get'."""
+    for part in re.split(r"&&|\|\||;|\||\n", cmd or ""):
+        w = part.strip().split()
+        while w and (w[0] in PREFIX or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w[0])):
+            w = w[1:]
+        if not w or w[0] in SKIP_SEG or w[0].startswith("#"):
+            continue
+        name = os.path.basename(w[0])
+        rest = [x for x in w[1:] if not x.startswith("-")]
+        if (name in RUNNERS or name in SUBCMD) and rest:
+            return f"{name} {os.path.basename(rest[0])}"[:40]
+        return name[:40]
+    return "?"
+
+
+def tool_key(n, inp):
+    """Same keys as parse(): Bash calls are grouped by sig(), Skill/Agent by their name."""
+    if n == "Bash":
+        return "Bash: " + sig(inp.get("command", ""))
+    if n == "Skill":
+        return "Skill: " + str(inp.get("skill", ""))
+    if n == "Agent":
+        return "Agent: " + str(inp.get("subagent_type") or "general-purpose")
+    return n
+
+
+def new_stats():
+    return dict(title=None, first=None, start=None, end=None, usage={}, ntools=0,
+                tools=Counter(), tool_tok=Counter(), tool_carry=Counter(),
+                ctx=Counter(), ctx_carry=Counter(), plugins_avail=set(),
+                plugins_used=set(), agents=[])
+
+
+def parse(path, since=0.0, fast=False):
+    S = new_stats()
+    id2tool, loads = {}, []  # loads: (api_index, kind, key, tokens)
+    last_skill = None
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            if fast and '"assistant"' not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            t = r.get("type")
+            if t in ("ai-title", "custom-title"):
+                S["title"] = r.get("customTitle") or r.get("aiTitle") or S["title"]
+                continue
+            tt = ts(r.get("timestamp") or "")
+            if tt is None or tt < since:
+                continue
+            S["start"] = S["start"] or tt
+            S["end"] = tt
+            m = r.get("message") or {}
+            if t == "assistant":
+                if m.get("usage") and m.get("id"):
+                    S["usage"][m["id"]] = dict(m["usage"], _model=m.get("model") or "")
+                for b in m.get("content") or []:
+                    if not (isinstance(b, dict) and b.get("type") == "tool_use"):
+                        continue
+                    n, inp = b.get("name", "?"), b.get("input") or {}
+                    key = tool_key(n, inp)
+                    if n == "Skill":
+                        last_skill = key
+                        if ":" in key:
+                            S["plugins_used"].add(key.split(": ", 1)[1].split(":")[0])
+                    elif n.startswith("mcp__"):
+                        S["plugins_used"].add("mcp:" + n.split("__")[1])
+                    id2tool[b.get("id")] = (key, inp)
+                    S["ntools"] += 1
+                    S["tools"][key] += 1
+                    k = est(len(json.dumps(inp)))
+                    S["tool_tok"][key] += k
+                    loads.append((len(S["usage"]), "tool", key, k))
+            elif t == "user":
+                c = m.get("content")
+                if isinstance(c, str):
+                    if S["first"] is None and not c.lstrip().startswith("<"):
+                        S["first"] = c
+                    if r.get("isMeta") and last_skill:
+                        loads.append((len(S["usage"]), "ctx", last_skill, est(len(c))))
+                        last_skill = None
+                    continue
+                for b in c or []:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "tool_result":
+                        key, inp = id2tool.get(b.get("tool_use_id"), ("?", {}))
+                        k = rsize(b.get("content", ""))
+                        S["tool_tok"][key] += k
+                        loads.append((len(S["usage"]), "tool", key, k))
+                        fp = inp.get("file_path", "") if key == "Read" else ""
+                        if fp.startswith(CTX_DIRS):
+                            loads.append((len(S["usage"]), "ctx", "Read " + fp.replace(HOME, "~"), k))
+                    elif b.get("type") == "text" and r.get("isMeta") and last_skill:
+                        loads.append((len(S["usage"]), "ctx", last_skill, est(len(b.get("text", "")))))
+                        last_skill = None
+                    elif b.get("type") == "text" and S["first"] is None and not b.get("text", "").startswith("<"):
+                        S["first"] = b.get("text")
+            elif t == "attachment":
+                a = r.get("attachment") or {}
+                at, i = a.get("type"), len(S["usage"])
+                if at == "instructions":
+                    for f in a.get("files") or []:
+                        loads.append((i, "ctx", (f.get("path") or "?").replace(HOME, "~"), est(len(f.get("content") or ""))))
+                elif at == "nested_memory":
+                    loads.append((i, "ctx", (a.get("path") or "?").replace(HOME, "~"), est(len(a.get("content") or ""))))
+                elif at == "skill_listing":
+                    loads.append((i, "ctx", "(skill listing)", est(len(a.get("content") or ""))))
+                    for nm in a.get("names") or []:
+                        if ":" in nm:
+                            S["plugins_avail"].add(nm.split(":")[0])
+                elif at == "mcp_instructions_delta":
+                    loads.append((i, "ctx", "(MCP instructions)", est(len(json.dumps(a.get("addedBlocks") or "")))))
+                elif at == "hook_success":
+                    loads.append((i, "ctx", "(hook output) " + str(a.get("hookName") or ""), est(len(a.get("content") or a.get("stdout") or ""))))
+    total = len(S["usage"])
+    for i, kind, key, k in loads:
+        S[kind + "_carry"][key] += k * max(total - i, 0)
+        if kind == "ctx":
+            S["ctx"][key] += k
+    if not fast:
+        sub = path[:-6] + "/subagents"
+        for f in sorted(glob.glob(sub + "/*.jsonl")):
+            A = parse(f, since)
+            if A["usage"]:
+                A["id"] = os.path.basename(f)[:-6]
+                try:
+                    meta = json.load(open(f[:-6] + ".meta.json"))
+                    A["title"] = f"[{meta.get('agentType', '?')}/{meta.get('model', '')}] {meta.get('description', '')}"
+                except Exception:
+                    pass
+                S["agents"].append(A)
+    return S
+
+
+def tok(S):
+    u = Counter()
+    for x in S["usage"].values():
+        u["in"] += x.get("input_tokens") or 0
+        u["cw"] += x.get("cache_creation_input_tokens") or 0
+        u["cr"] += x.get("cache_read_input_tokens") or 0
+        u["out"] += x.get("output_tokens") or 0
+    return u
+
+
+def agents_total(S):
+    t = Counter()
+    for A in S["agents"]:
+        t += tok(A)
+        t += agents_total(A)
+    return t
+
+
+# ---- cost ---------------------------------------------------------------------------
+
+def price_for(model):
+    if not model:
+        return None
+    if model in PRICE:
+        return PRICE[model]
+    for k in sorted(PRICE, key=len, reverse=True):  # dated IDs such as claude-haiku-4-5-20251001
+        if model.startswith(k):
+            return PRICE[k]
+    return None
+
+
+def entry_cost(model, inn, cw, cr, out):
+    p = price_for(model)
+    if p is None:
+        return None
+    if model.startswith("claude-haiku-5-5") and inn + cw + cr > 100000:
+        p = HAIKU55_LONG
+    return (inn * p[0] + cw * p[1] + cr * p[2] + out * p[3]) / 1e6
+
+
+def usage_cost(rows):
+    """rows: (model, input, cache_w, cache_r, output). Returns (dollars, calls with no price)."""
+    total, unpriced = 0.0, 0
+    for row in rows:
+        c = entry_cost(*row)
+        if c is None:
+            unpriced += 1
+        else:
+            total += c
+    return total, unpriced
+
+
+def dict_rows(d):  # from parse(): message id -> usage dict
+    for u in d.values():
+        yield (u.get("_model") or "", u.get("input_tokens") or 0, u.get("cache_creation_input_tokens") or 0,
+               u.get("cache_read_input_tokens") or 0, u.get("output_tokens") or 0)
+
+
+def list_rows(d):  # from the incremental state: message id -> [in, cache_w, cache_r, out, model]
+    for v in d.values():
+        yield (v[4], v[0], v[1], v[2], v[3])
+
+
+def session_cost(S):
+    c, n = usage_cost(dict_rows(S["usage"]))
+    for A in S["agents"]:
+        c2, n2 = session_cost(A)
+        c, n = c + c2, n + n2
+    return c, n
+
+
+# ---- incremental state (statusline + guard) ------------------------------------------
+
+def scan(path, rec):
+    """Fold only the bytes appended since rec['off'] into rec (transcripts are append-only)."""
+    size = os.path.getsize(path)
+    if rec.get("off", 0) > size:  # file was replaced or truncated: start over
+        rec = {}
+    rec.setdefault("off", 0)
+    rec.setdefault("usage", {})  # message id -> [in, cache_w, cache_r, out, model]; last write wins
+    rec.setdefault("tools", {})  # tool key -> calls
+    with open(path, "rb") as fh:
+        fh.seek(rec["off"])
+        data = fh.read(size - rec["off"])
+    end = data.rfind(b"\n") + 1  # a line still being written waits for the next run
+    for line in data[:end].splitlines():
+        if b'"assistant"' not in line:
+            continue
+        try:
+            r = json.loads(line)
+        except Exception:
+            continue
+        if r.get("type") != "assistant":
+            continue
+        m = r.get("message") or {}
+        if m.get("usage") and m.get("id"):
+            u = m["usage"]
+            rec["usage"][m["id"]] = [u.get("input_tokens") or 0, u.get("cache_creation_input_tokens") or 0,
+                                     u.get("cache_read_input_tokens") or 0, u.get("output_tokens") or 0,
+                                     m.get("model") or ""]
+        for b in m.get("content") or []:
+            if isinstance(b, dict) and b.get("type") == "tool_use":
+                k = tool_key(b.get("name", "?"), b.get("input") or {})
+                rec["tools"][k] = rec["tools"].get(k, 0) + 1
+    rec["off"] += end
+    return rec
+
+
+def state_for(sid, transcript, subs=True):
+    """Load the per-session state, scan what is new, save it. Subagent files are scanned too if subs."""
+    os.makedirs(CACHE, exist_ok=True)
+    sf = os.path.join(CACHE, sid + ".json")
+    try:
+        with open(sf) as fh:
+            st = json.load(fh)
+    except Exception:
+        st = {}
+    if st.get("v") != STATE_VERSION:  # old layout (no model per call): rebuild from the transcript
+        st = {}
+    st["v"] = STATE_VERSION
+    st["main"] = scan(transcript, st.get("main", {}))
+    if subs:
+        allsubs = st.get("subs", {})
+        for f in sorted(glob.glob(transcript[:-6] + "/subagents/*.jsonl")):
+            k = os.path.basename(f)
+            allsubs[k] = scan(f, allsubs.get(k, {}))
+        st["subs"] = allsubs
+    tmp = sf + f".{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(st, fh)
+    os.replace(tmp, sf)
+    return st
+
+
+def sum4(vals):
+    t = [0, 0, 0, 0]
+    for v in vals:
+        t = [a + b for a, b in zip(t, v)]
+    return t
+
+
+# ---- formatting ---------------------------------------------------------------------
+
+def h(n):
+    n = float(n)
+    for unit, d in (("B", 1e9), ("M", 1e6), ("k", 1e3)):
+        if abs(n) >= d:
+            return f"{n / d:.1f}{unit}"
+    return str(int(n))
+
+
+def money(x):
+    return "–" if x is None else f"${x:,.2f}"
+
+
+def title(S, n=38):
+    s = (S["title"] or S["first"] or "(no prompt)").replace("\n", " ").strip()
+    return s[:n - 1] + "…" if len(s) > n else s
+
+
+def clip_left(s, n):
+    return s if len(s) <= n else "…" + s[-(n - 1):]
+
+
+def vis(s):
+    return len(re.sub(r"\x1b\[[0-9;]*m", "", s))
+
+
+def cell(s, w, right=False):
+    pad = " " * max(w - vis(s), 0)
+    return pad + s if right else s + pad
+
+
+def bar(frac, n=10, colour=None):
+    frac = max(0.0, min(1.0, frac or 0.0))
+    k = round(frac * n)
+    colour = colour or CYAN
+    return f"{colour}{'█' * k}{RESET}{DIM}{'░' * (n - k)}{RESET}"
+
+
+def table(headers, rows, aligns):
+    """aligns: string of 'l' or 'r' per column. Cells may hold ANSI colour codes."""
+    widths = [vis(x) for x in headers]
+    for r in rows:
+        widths = [max(w, vis(c)) for w, c in zip(widths, r)]
+    sep = "  "
+    print(DIM + sep.join(cell(x, w, a == "r") for x, w, a in zip(headers, widths, aligns)) + RESET)
+    print(DIM + "─" * (sum(widths) + len(sep) * (len(widths) - 1)) + RESET)
+    for r in rows:
+        print(sep.join(cell(c, w, a == "r") for c, w, a in zip(r, widths, aligns)))
+
+
+def rule(width=100):
+    print(DIM + "─" * width + RESET)
+
+
+# ---- reports ------------------------------------------------------------------------
+
+def report(a):
+    since = time.time() - (a.hours * 3600 if a.hours else a.days * 86400)
+    span = f"{a.hours:g} h" if a.hours else f"{a.days:g} d"
+    files = [f for f in glob.glob(ROOT + "/*/*.jsonl") if os.path.getmtime(f) >= since]
+    if a.session:
+        files = [f for f in files if os.path.basename(f).startswith(a.session)]
+    sessions = []
+    for f in files:
+        S = parse(f, since)
+        if S["usage"]:
+            S["id"], S["project"] = os.path.basename(f)[:-6], os.path.basename(os.path.dirname(f))
+            S["u"], S["au"] = tok(S), agents_total(S)
+            S["cost"], S["unpriced"] = session_cost(S)
+            sessions.append(S)
+    sessions.sort(key=lambda S: -S["cost"])
+    grand = sum((S["u"] + S["au"] for S in sessions), Counter())
+    gcost = sum(S["cost"] for S in sessions)
+    gcalls = sum(len(S["usage"]) + sum(len(A["usage"]) for A in S["agents"]) for S in sessions)
+    gtools = sum(S["ntools"] + sum(A["ntools"] for A in S["agents"]) for S in sessions)
+    unpriced = sum(S["unpriced"] for S in sessions)
+
+    print(f"{BOLD}ccstats{RESET}  {DIM}last {span} · {len(sessions)} sessions · costs are estimates{RESET}\n")
+    cards = [("COST", f"{GREEN}{BOLD}{money(gcost)}{RESET}"), ("INPUT", h(grand["in"])),
+             ("CACHE WRITE", h(grand["cw"])), ("CACHE READ", h(grand["cr"])),
+             ("OUTPUT", h(grand["out"])), ("MODEL CALLS", f"{gcalls:,}"), ("TOOL CALLS", f"{gtools:,}")]
+    print("   ".join(f"{DIM}{k}{RESET} {v}" for k, v in cards) + "\n")
+
+    rows = []
+    for S in sessions:
+        share = S["cost"] / gcost if gcost else 0
+        rows.append([title(S, 36), f"{money(S['cost'])}", bar(share, 10, YELLOW if share > 0.3 else CYAN),
+                     f"{share:>4.0%}", f"{len(S['usage'])}", f"{S['ntools']}",
+                     h(S["u"]["cr"]), h(S["u"]["out"]), f"{DIM}{S['id'][:8]}{RESET}"])
+        for A in S["agents"]:
+            ac, _ = session_cost(A)
+            ash = ac / gcost if gcost else 0
+            rows.append([f"{DIM}  ↳ {title(A, 33)}{RESET}", f"{DIM}{money(ac)}{RESET}", bar(ash, 10, DIM),
+                         f"{DIM}{ash:>4.0%}{RESET}", f"{DIM}{len(A['usage'])}{RESET}", f"{DIM}{A['ntools']}{RESET}",
+                         f"{DIM}{h(tok(A)['cr'])}{RESET}", f"{DIM}{h(tok(A)['out'])}{RESET}", ""])
+    table(["SESSION", "COST", "SHARE", "", "CALLS", "TOOLS", "CACHE READ", "OUTPUT", "ID"], rows,
+          "lrlrrrrrl")
+    if unpriced:
+        print(f"\n{DIM}{unpriced} calls use a model with no price in PRICE and are left out of the cost.{RESET}")
+    print(f"{DIM}details: ccstats --session <id> · tool and context breakdown per session{RESET}")
+
+    for S in sessions[: a.top]:
+        detail(S, a)
+
+
+def detail(S, a):
+    print("\n")
+    print(f"{BOLD}{title(S, 80)}{RESET}  {DIM}{S['id']}{RESET}")
+    print(f"{DIM}project{RESET} {S['project']}   {DIM}cost{RESET} {GREEN}{money(S['cost'])}{RESET} (est.)   "
+          f"{DIM}subagents{RESET} {len(S['agents'])} ({h(sum(agents_total(S).values()))} tokens)")
+    print(f"{DIM}plugins available{RESET} {', '.join(sorted(S['plugins_avail'])) or '-'}")
+    print(f"{DIM}plugins / MCP used{RESET} {', '.join(sorted(S['plugins_used'])) or '-'}\n")
+
+    print(f"{BOLD}Context loaded{RESET}")
+    top_ctx = S["ctx_carry"].most_common(a.rows)
+    peak = max((v for _, v in top_ctx), default=1)
+    table(["SOURCE", "LOADED~", "RE-READ~", ""],
+          [[clip_left(k, 60), h(S["ctx"][k]), h(v), bar(v / peak, 12, MAGENTA)] for k, v in top_ctx],
+          "lrrl")
+
+    print(f"\n{BOLD}Tools{RESET}")
+    top_t = S["tools"].most_common(a.rows)
+    peak = max((v for _, v in top_t), default=1)
+    table(["TOOL", "CALLS", "IO~", "RE-READ~", ""],
+          [[k[:44], f"{v:,}", h(S["tool_tok"][k]), h(S["tool_carry"][k]), bar(v / peak, 12)] for k, v in top_t],
+          "lrrrl")
+
+
+def claude_footer_header(data):
+    model = data.get("model") or {}
+    model_name = model.get("display_name") or model.get("id") or "Claude Code"
+    context = (data.get("context_window") or {}).get("used_percentage") or 0
+    fields = [f"[{model_name}] context {int(context)}%"]
+
+    rate_limits = data.get("rate_limits") or {}
+    five_hour = (rate_limits.get("five_hour") or {}).get("used_percentage")
+    if five_hour is not None:
+        fields.append(f"5h limit {int(five_hour)}%")
+
+    cache = data.get("prompt_cache") or {}
+    expires = cache.get("expires_at")
+    if expires is not None:
+        remaining = int(expires) - int(time.time())
+        ttl = cache.get("ttl") or "?"
+        if remaining > 0:
+            minutes, seconds = divmod(remaining, 60)
+            fields.append(f"cache {ttl} warm, {minutes}m{seconds}s left")
+        else:
+            fields.append(f"cache {ttl} cold")
+
+    return " | ".join(fields)
+
+
+def statusline(include_header=False):
+    use_color(not os.environ.get("NO_COLOR"))
+    raw = sys.stdin.read()
+    d = json.loads(raw)
+    os.makedirs(CACHE, exist_ok=True)
+    with open(os.path.join(CACHE, "last-statusline.json"), "w") as fh:  # the payload, for checking fields
+        fh.write(raw)
+    if include_header:
+        print(claude_footer_header(d))
+    p = d.get("transcript_path") or ""
+    if not os.path.exists(p):
+        print("ccstats: no transcript yet")
+        return
+    st = state_for(d.get("session_id") or os.path.basename(p)[:-6], p)
+    main = st["main"]
+    use = list(main["usage"].values())
+    inn, cw, cr, out = sum4(use)
+    lc = sum(use[-1][:3]) if use else 0  # context of the last API call
+    tools = main["tools"]
+    ntools = sum(tools.values())
+    top = max(tools.items(), key=lambda kv: kv[1], default=None)
+    topt = f" {DIM}·{RESET} top tool \"{top[0]}\" ({top[1]}×)" if top else ""
+    subs = list(st.get("subs", {}).values())
+    sa = sum(sum(sum4(v["usage"].values())) for v in subs)
+
+    c = (d.get("cost") or {}).get("total_cost_usd")
+    if c is not None:
+        cost = f"{GREEN}${c:.2f}{RESET}"
+    else:  # the payload has no cost: estimate from the tokens
+        est_cost, _ = usage_cost(list_rows(main["usage"]))
+        for v in subs:
+            est_cost += usage_cost(list_rows(v["usage"]))[0]
+        cost = f"{GREEN}~${est_cost:.2f}{RESET}"
+
+    sep = f" {DIM}·{RESET} "
+    print(f"{BOLD}context{RESET} {h(lc)}{sep}{len(use)} model calls{sep}new input {h(inn)}{sep}cache write {h(cw)}"
+          f"{sep}cache read {h(cr)}{sep}output {h(out)}"
+          f"{sep}{ntools} tool calls{topt}{sep}{len(subs)} agents ({h(sa)}){sep}{cost}")
+
+
+def guard():
+    d = json.load(sys.stdin)
+    s = sig((d.get("tool_input") or {}).get("command", ""))
+    p, limit = d.get("transcript_path") or "", int(os.environ.get("CCSTATS_REPEAT_LIMIT", "10"))
+    ignore = os.environ.get("CCSTATS_GUARD_IGNORE", "grep rg ls cat head tail sed awk find wc jq kc() git kubectl twg gh").split()
+    if s == "?" or s in ignore or s.split()[0] in ignore or not os.path.exists(p):
+        return
+    sid = d.get("session_id") or os.path.basename(p)[:-6]
+    n = state_for(sid, p, subs=False)["main"]["tools"].get("Bash: " + s, 0) + 1
+    if n >= limit and n % limit == 0:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+              "permissionDecisionReason": f"ccstats: '{s}' has run {n} times this session. Batch the changes and "
+                                          f"run it once, or approve if this repetition is intended."}}))
+
+
+# Codex history comes from rollout JSONL files under CODEX_HOME (default ~/.codex).
+# Input includes cache reads and writes. Reasoning tokens are a subset of output.
+CODEX_TOKENS = {
+    "input_tokens": "input",
+    "cached_input_tokens": "cache read",
+    "cache_write_input_tokens": "cache write",
+    "output_tokens": "output",
+    "reasoning_output_tokens": "reasoning",
+}
+CODEX_USAGE_LABELS = {label: label for label in CODEX_TOKENS.values()}
+CODEX_FOOTER_URI = "ui://ccstats/footer"
+
+
+def codex_home():
+    return Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+
+
+def codex_files():
+    for folder in ("sessions", "archived_sessions"):
+        yield from (codex_home() / folder).rglob("rollout-*.jsonl")
+
+
+def codex_parent(meta):
+    source = meta.get("source")
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+    if isinstance(spawn, dict):
+        return spawn.get("parent_thread_id") or meta.get("parent_thread_id")
+    if meta.get("thread_source") == "subagent":
+        return meta.get("parent_thread_id")
+    return None
+
+
+def parse_codex(path, since=0):
+    session = {"id": "", "project": "", "model": "", "parent": None, "started": 0, "usage": Counter(),
+               "tools": Counter(), "calls": 0, "context": None, "cache_hits": 0, "last_cache": None,
+               "spawned": set()}
+    responses = set()
+    tool_calls = set()
+    previous_total = None
+    has_usage_records = False
+    history_start = None
+    with path.open(encoding="utf-8", errors="replace") as transcript:
+        for line in transcript:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+                continue
+            payload = record["payload"]
+            kind = record.get("type")
+            timestamp = ts(record.get("timestamp") or "") or 0
+            in_window = timestamp >= since
+            if kind == "session_meta":
+                if not session["id"]:
+                    session["id"] = payload.get("id") or payload.get("session_id") or ""
+                    session["project"] = Path(payload.get("cwd") or "").name
+                    session["parent"] = codex_parent(payload)
+                    session["started"] = timestamp
+                    history_start = payload.get("subagent_history_start_ordinal")
+                continue
+            ordinal = record.get("ordinal")
+            if history_start is not None and ordinal is not None and ordinal < history_start:
+                continue
+            if kind == "turn_context":
+                session["model"] = payload.get("model") or session["model"]
+            if kind == "response_item" and payload.get("type") in ("function_call", "custom_tool_call", "web_search_call"):
+                call_id = payload.get("call_id") or payload.get("id")
+                if not call_id or call_id not in tool_calls:
+                    if in_window:
+                        session["tools"][payload.get("name") or payload["type"]] += 1
+                    if call_id:
+                        tool_calls.add(call_id)
+            if kind == "event_msg" and in_window and payload.get("type") == "collab_agent_spawn_end":
+                if child_id := payload.get("new_thread_id"):
+                    session["spawned"].add(child_id)
+
+            if kind == "token_usage_record":
+                usage = payload.get("usage")
+                if not isinstance(usage, dict) or not usage:
+                    continue
+                if session["id"] and payload.get("thread_id") not in (None, session["id"]):
+                    continue
+                has_usage_records = True
+                response_id = payload.get("response_id")
+                if response_id:
+                    if response_id in responses:
+                        continue
+                    responses.add(response_id)
+            elif kind == "event_msg" and payload.get("type") == "token_count" and not has_usage_records:
+                # Older logs use snapshots. Once per-request records appear, they
+                # also generate token_count events, which would count them twice.
+                info = payload.get("info") or {}
+                usage = info.get("last_token_usage")
+                total = info.get("total_token_usage")
+                if not isinstance(usage, dict) or not usage or (total is not None and total == previous_total):
+                    continue
+                previous_total = total
+            else:
+                continue
+            if in_window:
+                session["usage"].update({label: usage.get(key) or 0 for key, label in CODEX_TOKENS.items()})
+                session["calls"] += 1
+                session["context"] = usage.get("input_tokens")
+                session["last_cache"] = usage.get("cached_input_tokens")
+                session["cache_hits"] += bool(session["last_cache"])
+    return session
+
+
+def codex_usage_line(usage, fields):
+    return " · ".join(f"{label} {h(usage[key])}" for key, label in fields.items()
+                      if usage.get(key) is not None)
+
+
+def codex_rollouts(since=0):
+    files = {}
+    for path in codex_files():
+        try:
+            modified = path.stat().st_mtime_ns
+        except OSError:
+            continue
+        thread_id = path.stem[-36:]
+        if modified >= since * 1e9 and (thread_id not in files or modified > files[thread_id][1]):
+            files[thread_id] = (path, modified)
+    return files
+
+
+def codex_descendants(thread_id, children):
+    remaining = list(children.get(thread_id, ()))
+    visited = {thread_id}
+    while remaining:
+        child = remaining.pop()
+        if child not in visited:
+            visited.add(child)
+            remaining.extend(children.get(child, ()))
+    return visited - {thread_id}
+
+
+def codex_top_tool(tools):
+    top = tools.most_common(1)
+    return f"{top[0][0]} ({top[0][1]}×)" if top else "–"
+
+
+def codex_report(a):
+    seconds = a.hours * 3600 if a.hours else a.days * 86400
+    since = time.time() - seconds
+    sessions = []
+    children = defaultdict(set)
+    for path, _ in codex_rollouts(since).values():
+        try:
+            session = parse_codex(path, since)
+        except OSError:  # Codex can move a transcript when archiving it
+            continue
+        if session["parent"] and (session["started"] >= since or session["calls"] or session["tools"]):
+            children[session["parent"]].add(session["id"])
+        children[session["id"]].update(session["spawned"])
+        if session["calls"] or session["tools"] or session["spawned"]:
+            sessions.append(session)
+    if a.session:
+        selected = {s["id"] for s in sessions if s["id"].startswith(a.session)}
+        selected.update(thread_id for thread_id in children if thread_id.startswith(a.session))
+        subagents = set().union(*(codex_descendants(thread_id, children) for thread_id in selected))
+        sessions = [s for s in sessions if s["id"] in selected or s["id"] in subagents]
+    else:
+        subagents = set().union(*children.values())
+    sessions.sort(key=lambda s: s["usage"]["input"] + s["usage"]["output"], reverse=True)
+    totals = sum((s["usage"] for s in sessions), Counter())
+    tools = sum((s["tools"] for s in sessions), Counter())
+    span = f"{a.hours:g} h" if a.hours else f"{a.days:g} d"
+    print(f"{BOLD}ccstats{RESET}  Codex · last {span} · {len(sessions)} threads")
+    print(f"{codex_usage_line(totals, CODEX_USAGE_LABELS) or 'No token usage recorded'}"
+          f" · {sum(s['cache_hits'] for s in sessions)}/{sum(s['calls'] for s in sessions)} requests hit cache")
+    print(f"{tools.total()} tool calls · {len(tools)} tools · top tool {codex_top_tool(tools)}"
+          f" · {len(subagents)} subagents\n")
+    table(["PROJECT", "INPUT", "CACHE READ", "OUTPUT", "CALLS", "TOOL CALLS", "SUBAGENTS", "ID"],
+          [[clip_left(s["project"] or "–", 24), h(s["usage"]["input"]), h(s["usage"]["cache read"]),
+            h(s["usage"]["output"]), str(s["calls"]), str(s["tools"].total()),
+            str(len(codex_descendants(s["id"], children))), s["id"][:8]]
+           for s in sessions], "lrrrrrrl")
+    for s in sessions[:a.top]:
+        print(f"\n{s['id']}  {s['model'] or 'Codex'}")
+        table(["TOOL", "CALLS"], [[name, str(count)] for name, count in s["tools"].most_common(a.rows)], "lr")
+
+
+@lru_cache(maxsize=4096)
+def codex_rollout_parent(path):
+    with path.open(encoding="utf-8", errors="replace") as transcript:
+        header = json.loads(transcript.readline())
+    if header.get("type") == "session_meta":
+        return codex_parent(header.get("payload") or {})
+    return None
+
+
+@lru_cache(maxsize=32)
+def cached_codex_rollout(path, _modified):
+    return parse_codex(path)
+
+
+def codex_thread_activity(session_id=None, exact=False):
+    files = codex_rollouts()
+    if exact:
+        thread_id = session_id if session_id in files else None
+    else:
+        thread_id = max((thread_id for thread_id in files if thread_id.startswith(session_id or "")),
+                        key=lambda key: files[key][1], default=None)
+    if thread_id is None:
+        return None
+    try:
+        session = cached_codex_rollout(*files[thread_id])
+    except OSError:
+        return None
+    children = defaultdict(set)
+    children[thread_id].update(session["spawned"])
+    for key, (path, _) in files.items():
+        try:
+            parent = codex_rollout_parent(path)
+        except (OSError, ValueError, AttributeError):
+            continue
+        if parent:
+            children[parent].add(key)
+
+    descendants = set()
+    remaining = list(children[thread_id])
+    subagent_tokens = 0
+    while remaining:
+        child = remaining.pop()
+        if child == thread_id or child in descendants:
+            continue
+        descendants.add(child)
+        remaining.extend(children.get(child, ()))
+        if child in files:
+            try:
+                stats = cached_codex_rollout(*files[child])
+            except OSError:
+                continue
+            subagent_tokens += stats["usage"]["input"] + stats["usage"]["output"]
+            remaining.extend(stats["spawned"])
+    return {**session, "subagents": len(descendants), "subagent_tokens": subagent_tokens}
+
+
+def codex_activity_fields(stats):
+    # The last request's cached input records a hit or miss. The rollout has no expiry time.
+    last_cache = stats["last_cache"]
+    cache = "cache unknown" if last_cache is None else ("cache warm (last hit)" if last_cache else "cache miss (last request)")
+    tools = stats["tools"]
+    fields = [f"{cache}, TTL unknown", f"{tools.total()} tool calls / {len(tools)} tools"]
+    if tools:
+        fields.append(f"top tool {codex_top_tool(tools)}")
+    fields.append(f"{stats['subagents']} subagents ({h(stats['subagent_tokens'])} tokens)")
+    return fields
+
+
+def codex_statusline(a):
+    s = codex_thread_activity(a.session or os.environ.get("CODEX_THREAD_ID"))
+    if s is None:
+        print("ccstats: no matching local Codex transcript")
+        return
+    parts = [f"Codex ({s['id'][:8]})"]
+    if s["context"] is not None:
+        parts.append(f"last input {h(s['context'])}")
+        parts.append(codex_usage_line(s["usage"], CODEX_USAGE_LABELS))
+    parts.extend([f"{s['calls']} model calls", *codex_activity_fields(s)])
+    print(" · ".join(parts))
+
+
+def codex_footer(state, activity=None):
+    thread = state.get("thread") or {}
+    stats = (activity.read(thread.get("id")) if activity else None) or {}
+    model = thread.get("model") or {}
+    model_name = model.get("display_name") or model.get("id") or stats.get("model") or "Codex"
+    usage = thread.get("usage") or {}
+    context = usage.get("context") or {}
+    used = context.get("used_tokens", stats.get("context")) or 0
+    percent = context.get("used_percentage")
+    if percent is None and (window := context.get("context_window_size")):
+        percent = 100 * used / window
+    context_percent = f"{percent:.0f}%" if percent is not None else ("–" if used else "0%")
+
+    # The snapshot provides live usage. Local rollouts also provide call and agent counts.
+    total = usage.get("total") or {}
+    recorded = stats.get("usage", {})
+    input_tokens = total.get("total_input_tokens", recorded.get("input", 0))
+    cache_write = total.get("cache_write_input_tokens", recorded.get("cache write", 0))
+    cache_read = total.get("cache_read_input_tokens", recorded.get("cache read", 0))
+    new_input = total.get("other_input_tokens", max(0, input_tokens - cache_write - cache_read))
+    output = total.get("output_tokens", recorded.get("output", 0))
+    cost = (usage.get("cost") or {}).get("total_cost_usd")
+    calls = stats.get("calls", 0)
+    if cost is None and not (used or input_tokens or output or calls):
+        cost = 0
+
+    sep = " · "
+    fields = [
+        h(used),
+        f"{calls} model calls",
+        f"new input {h(new_input)}",
+        f"cache write {h(cache_write)}",
+        f"cache read {h(cache_read)}",
+        f"output {h(output)}",
+        f"{sum(stats.get('tools', {}).values())} tool calls",
+        f"{stats.get('subagents', 0)} agents ({h(stats.get('subagent_tokens', 0))})",
+    ]
+    children = [
+        f"[{model_name}] context {context_percent}\n",
+        {"type": "bold", "children": ["context"]},
+        f" {sep.join(fields)}{sep}",
+        {"type": "text", "props": {"color": "green"} if cost is not None else {},
+         "children": [money(cost)]},
+    ]
+
+    approval = thread.get("approval") or {}
+    permissions = thread.get("permissions") or {}
+    if approval.get("reviewer") == "auto-review" and approval.get("policy") != "never":
+        children.extend([
+            "\n",
+            {"type": "text", "props": {"color": "yellow", "weight": "bold"},
+             "children": ["▸▸ Approve for me"]},
+            " (/permissions)",
+        ])
+    elif mode := permissions.get("display_name"):
+        children.append(f"\n▸▸ {mode} (/permissions)")
+
+    return {"type": "text", "children": children}
+
+
+class CodexFooterActivity:
+    """Read local rollouts off the MCP request path so footer polling stays responsive."""
+
+    def __init__(self, executor):
+        self.executor = executor
+        self.pending = None
+        self.requested = None
+        self.updated = 0
+        self.latest = (None, None)
+
+    def read(self, thread_id):
+        if not thread_id:
+            return None
+        if self.pending is not None and self.pending.done():
+            try:
+                self.latest = (self.requested, self.pending.result())
+            except (OSError, ValueError, AttributeError, TypeError):
+                self.latest = (self.requested, None)
+            self.pending = None
+        now = time.monotonic()
+        if self.pending is None and (self.requested != thread_id or now - self.updated >= 2):
+            self.requested = thread_id
+            self.updated = now
+            self.pending = self.executor.submit(codex_thread_activity, thread_id, True)
+        return self.latest[1] if self.latest[0] == thread_id else None
+
+
+def codex_mcp_response(method, params, activity=None):
+    resource = {"uri": CODEX_FOOTER_URI, "mimeType": "application/json"}
+    if method == "initialize":
+        return {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}, "resources": {}},
+                "serverInfo": {"name": "ccstats", "version": "1.0"}}
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": [{"name": "statusline", "title": "ccstats", "description": "Show live Codex token usage.",
+                           "inputSchema": {"type": "object", "properties": {}},
+                           "_meta": {"openai/ui": {"entrypoints": [
+                               {"type": "statusline", "resourceUri": CODEX_FOOTER_URI}]}}}]}
+    if method == "tools/call" and params.get("name") == "statusline":
+        return {"content": [{"type": "text", "text": "Select ccstats in Codex /statusline."}]}
+    if method == "resources/list":
+        return {"resources": [dict(resource, name="ccstats footer")]}
+    if method == "resources/templates/list":
+        return {"resourceTemplates": []}
+    if method == "resources/read" and params.get("uri") == CODEX_FOOTER_URI:
+        state = (params.get("_meta") or {}).get("com.openai/codex-statusline-state") or {}
+        return {"contents": [dict(resource, text=json.dumps(codex_footer(state, activity), ensure_ascii=False))]}
+    raise KeyError(method)
+
+
+def codex_mcp():
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        serve_codex_mcp(CodexFooterActivity(executor))
+
+
+def serve_codex_mcp(activity):
+    for line in sys.stdin:
+        reply = {"jsonrpc": "2.0", "id": None}
+        try:
+            request = json.loads(line)
+            if not isinstance(request, dict) or not isinstance(request.get("method"), str):
+                reply["error"] = {"code": -32600, "message": "Invalid request"}
+            elif "id" not in request:
+                continue
+            else:
+                reply["id"] = request["id"]
+                reply["result"] = codex_mcp_response(request["method"], request.get("params") or {}, activity)
+        except json.JSONDecodeError:
+            reply["error"] = {"code": -32700, "message": "Parse error"}
+        except KeyError:
+            reply["error"] = {"code": -32601, "message": "Method or resource not found"}
+        except (AttributeError, TypeError, ValueError):
+            reply["error"] = {"code": -32602, "message": "Invalid parameters"}
+        print(json.dumps(reply), flush=True)
+
+
+def is_ccstats_command(command, executable, option):
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return False
+    return len(args) == 2 and args[1] == option and (args[0] == str(executable) or Path(args[0]).name == "ccstats")
+
+
+def write_claude_settings(path, settings):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+        staged = Path(tmp.name)
+        try:
+            json.dump(settings, tmp, indent=2, ensure_ascii=False)
+            tmp.write("\n")
+            tmp.close()
+            if path.exists():
+                staged.chmod(path.stat().st_mode & 0o777)
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def init_claude(executable, replace, guard_hook):
+    config = (Path.home() / ".claude" / "settings.json").resolve()
+    original = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
+    settings = deepcopy(original)
+    launcher = shlex.quote(str(executable))
+    current = settings.get("statusLine")
+    current_command = (current or {}).get("command", "")
+    known_footer = any(is_ccstats_command(current_command, executable, option)
+                       for option in ("--statusline", "--claude-footer"))
+    if current and not replace and not known_footer:
+        print("Claude Code: kept your existing status line. Use --replace to select ccstats.")
+    else:
+        settings["statusLine"] = {**(current or {}), "type": "command", "command": f"{launcher} --claude-footer"}
+        print("Claude Code: selected the ccstats status line.")
+
+    if guard_hook:
+        entries = settings.setdefault("hooks", {}).setdefault("PreToolUse", [])
+        existing = next((hook for entry in entries if entry.get("matcher") == "Bash"
+                         for hook in entry.get("hooks", [])
+                         if is_ccstats_command(hook.get("command", ""), executable, "--guard")), None)
+        command = f"{launcher} --guard"
+        if existing is None:
+            entries.append({"matcher": "Bash", "hooks": [{"type": "command", "command": command}]})
+        else:
+            existing["command"] = command
+        print("Claude Code: enabled the repeat-command prompt.")
+
+    if settings != original:
+        write_claude_settings(config, settings)
+
+
+async def write_codex_settings(cli, config, values):
+    process = await asyncio.create_subprocess_exec(
+        cli, "app-server", "--listen", "stdio://", stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        env={**os.environ, "CODEX_HOME": str(config.parent)},
+    )
+
+    async def request(method, params=None, request_id=None):
+        message = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message["params"] = params
+        if request_id is not None:
+            message["id"] = request_id
+        process.stdin.write((json.dumps(message) + "\n").encode())
+        await process.stdin.drain()
+        if request_id is None:
+            return
+        while line := await process.stdout.readline():
+            response = json.loads(line)
+            if response.get("id") != request_id:
+                continue
+            if "error" in response:
+                raise ValueError(response["error"].get("message", "Codex rejected the configuration"))
+            return
+        raise ValueError("Codex app server closed during setup")
+
+    try:
+        async with asyncio.timeout(15):
+            await request("initialize", {"clientInfo": {"name": "ccstats", "version": "1.0"}}, 1)
+            await request("initialized")
+            edits = [{"keyPath": key, "value": value, "mergeStrategy": "replace"} for key, value in values.items()]
+            await request("config/batchWrite", {"filePath": str(config), "edits": edits}, 2)
+    finally:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+
+
+def init_codex(executable, replace):
+    cli = shutil.which("codex")
+    if not cli:
+        raise ValueError("install the Codex CLI and put it on your PATH")
+    feature = "tui_extensions_statusline"
+    config = codex_home().resolve() / "config.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    settings = tomllib.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
+    features = subprocess.run([cli, "features", "list"], capture_output=True, text=True, timeout=10,
+                              env={**os.environ, "CODEX_HOME": str(config.parent)})
+    if features.returncode:
+        raise ValueError(features.stderr.strip() or "could not read Codex CLI features")
+    if not any(line.split()[:1] == [feature] for line in features.stdout.splitlines()):
+        raise ValueError("update to a Codex CLI with custom status-line support")
+    server = {"command": str(executable), "args": ["--codex-mcp"]}
+    provider = {"server": "ccstats", "tool": "statusline"}
+    current_server = settings.get("mcp_servers", {}).get("ccstats")
+    current_provider = settings.get("tui", {}).get("status_line_provider")
+    owns_server = current_server and (
+        (current_server.get("command") == server["command"] or Path(current_server.get("command") or "").name == "ccstats")
+        and current_server.get("args") == server["args"]
+    )
+    if current_server is not None and not owns_server and not replace:
+        raise ValueError("an MCP server already uses the ccstats name. Use --replace to replace it")
+    if current_provider not in (None, "default", provider) and not replace:
+        print("Codex: kept your existing footer. Use --replace to select ccstats.")
+        return
+    if owns_server:
+        server = {**current_server, **server}
+        if server.get("enabled") is False:
+            server["enabled"] = True
+
+    values = {
+        "mcp_servers.ccstats": (current_server, server),
+        f"features.{feature}": (settings.get("features", {}).get(feature), True),
+        "tui.status_line_provider": (current_provider, provider),
+    }
+    updates = {key: wanted for key, (current, wanted) in values.items() if current != wanted}
+    if updates:
+        asyncio.run(write_codex_settings(cli, config, updates))
+    print("Codex: selected the ccstats footer.")
+
+
+def init(argv):
+    parser = argparse.ArgumentParser(prog="ccstats init", description="Configure the live status line.")
+    parser.add_argument("target", nargs="?", choices=("claude", "codex", "both"))
+    parser.add_argument("--guard", action="store_true", help="also enable the Claude Code repeat-command prompt")
+    parser.add_argument("--replace", action="store_true", help="replace an existing status line")
+    args = parser.parse_args(argv)
+    target = args.target
+    if target is None:
+        if not sys.stdin.isatty():
+            parser.error("choose claude, codex, or both")
+        print("1. Claude Code\n2. Codex\n3. Both")
+        try:
+            choice = input("Select a client [1–3]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return 1
+        target = {"1": "claude", "2": "codex", "3": "both"}.get(choice)
+        if target is None:
+            parser.error("choose 1, 2, or 3")
+    if target == "codex" and args.guard:
+        parser.error("--guard is available for claude or both")
+
+    executable = Path(sys.argv[0]).absolute()
+    if not os.access(executable, os.X_OK):
+        parser.error("make ccstats executable before running init")
+    failed = False
+    for client in ("claude", "codex") if target == "both" else (target,):
+        try:
+            if client == "claude":
+                init_claude(executable, args.replace, args.guard)
+            else:
+                init_codex(executable, args.replace)
+        except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError) as exc:
+            print(f"ccstats init ({client}): {str(exc) or 'timed out'}", file=sys.stderr)
+            failed = True
+    return int(failed)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["init"]:
+        sys.exit(init(sys.argv[2:]))
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--days", type=float, default=1)
+    ap.add_argument("--hours", type=float)
+    ap.add_argument("--top", type=int, default=3, help="sessions to break down (default 3)")
+    ap.add_argument("--rows", type=int, default=15, help="rows per breakdown table")
+    ap.add_argument("--session", help="only this session id (prefix ok)")
+    ap.add_argument("--source", choices=("claude", "codex"), default="claude",
+                    help="client to report on (default: claude)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--statusline", action="store_true")
+    mode.add_argument("--claude-footer", action="store_true")
+    mode.add_argument("--guard", action="store_true")
+    mode.add_argument("--codex-mcp", action="store_true")
+    if len(sys.argv) == 1:
+        ap.print_help()
+        sys.exit(0)
+    a = ap.parse_args()
+    if a.guard and a.source != "claude":
+        ap.error("--guard requires Claude Code")
+    if a.claude_footer and a.source != "claude":
+        ap.error("--claude-footer requires Claude Code")
+    try:
+        if a.codex_mcp:
+            codex_mcp()
+        elif a.claude_footer:
+            statusline(include_header=True)
+        elif a.statusline:
+            codex_statusline(a) if a.source == "codex" else statusline()
+        elif a.guard:
+            guard()
+        else:
+            use_color(sys.stdout.isatty() and not os.environ.get("NO_COLOR"))
+            codex_report(a) if a.source == "codex" else report(a)
+    except BrokenPipeError:
+        pass
