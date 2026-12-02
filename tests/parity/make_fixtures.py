@@ -133,8 +133,18 @@ write(os.path.join(home, ".claude", "projects", ".hidden", "55555555-aaaa-4bbb-8
       [assistant(-50, "h1", "claude-opus-4-5", usage(1, 1, 1, 1))])
 
 # ---- Codex ------------------------------------------------------------------------------
+_rollout_count = 0
+
+
 def rollout(path, records):
+    # Give every rollout a distinct mtime. Linux file times come from a coarse
+    # clock, so files written in one burst can tie, and then "latest thread"
+    # depends on directory order, which differs between Python and Rust.
+    global _rollout_count
     write(path, records)
+    _rollout_count += 1
+    t = now - 3000 + _rollout_count
+    os.utime(path, (t, t))
 
 
 def tc(t, last, total, model=None):

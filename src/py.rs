@@ -189,7 +189,7 @@ pub fn format_g(f: f64) -> String {
             "0".into()
         };
     }
-    let sci = format!("{:.5e}", f);
+    let sci = format!("{f:.5e}");
     let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
     if (-4..6).contains(&exp) {
@@ -228,7 +228,7 @@ pub fn commas(n: i64) -> String {
 
 /// `f"{x:,.2f}"`.
 pub fn commas_f2(x: f64) -> String {
-    let s = format!("{:.2}", x);
+    let s = format!("{x:.2}");
     let (sign, body) = match s.strip_prefix('-') {
         Some(b) => ("-", b),
         None => ("", s.as_str()),
@@ -450,7 +450,7 @@ fn write_str(out: &mut String, s: &str, ascii: bool) {
             c if ascii && (c as u32) > 0x7e => {
                 let mut buf = [0u16; 2];
                 for unit in c.encode_utf16(&mut buf) {
-                    let _ = write!(out, "\\u{:04x}", unit);
+                    let _ = write!(out, "\\u{unit:04x}");
                 }
             }
             c => out.push(c),

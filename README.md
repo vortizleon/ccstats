@@ -4,14 +4,41 @@ Live status lines and local usage reports for Claude Code, Codex and pi.
 
 ## Install and set up
 
-ccstats is a single Rust binary. It needs no Python: the Python 3.13 requirement of the original script does not apply to it. Building needs Rust 1.88 or newer (edition 2024); install it with [rustup](https://rustup.rs). The Codex footer requires a CLI with custom status-line support (tested on 0.173.0).
+ccstats is a single Rust binary. It needs no Python at runtime.
+
+### Prerequisites
+
+Required on macOS and Linux:
+
+- **Rust 1.88 or newer**, with cargo. Install it with [rustup](https://rustup.rs): `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`, then open a new shell or run `. "$HOME/.cargo/env"`. Distribution packages are often too old, so prefer rustup. Check with `rustc --version`.
+- **A C linker.** macOS: `xcode-select --install`. Debian or Ubuntu: `sudo apt install build-essential`. Fedora: `sudo dnf install gcc`. Arch: `sudo pacman -S base-devel`.
+- **git** and **curl**. macOS has both after the command-line tools are installed. Linux: install them from your package manager if missing.
+
+Optional, depending on what you use:
+
+- **Claude Code** for the Claude Code footer and reports.
+- **Codex CLI 0.173 or newer** for the Codex footer. The footer needs a CLI with custom status-line support (tested on 0.173.0).
+- **pi** for the pi footer.
+
+Python is not needed to install or run ccstats. The parity tests in `tests/parity/` do need Python 3.13 or newer.
+
+### Install
+
+The quickest route is the installer, which builds from source and copies `ccstats`, `ccstats-prices.toml` and `pi-footer.ts` into `~/.local/bin`:
+
+```sh
+curl -fsSLo ccstats-install.sh https://raw.githubusercontent.com/vortizleon/ccstats/main/install.sh && sh ccstats-install.sh
+ccstats init
+```
+
+Set `CCSTATS_BIN_DIR` to install somewhere else, or `CCSTATS_REF` to build a branch or tag.
 
 Install with cargo from a clone:
 
 ```sh
-git clone https://github.com/vortizleon/ccstats-rs.git
-cd ccstats-rs
-cargo install --path .
+git clone https://github.com/vortizleon/ccstats.git
+cd ccstats
+cargo install --locked --path .
 ccstats init
 ```
 
@@ -34,7 +61,7 @@ Developing on ccstats? See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Python reference
 
-The original Python script (`ccstats`, Python 3.13+) stays in this repository as the behavioural reference until parity is signed off. `tests/parity/run.sh` runs both on the same fixtures and diffs every mode. `install.sh` still installs that Python version from `vortizleon/ccstats`.
+The original Python script (`ccstats`, Python 3.13+) stays in this repository as the behavioural reference. `tests/parity/run.sh` runs both on the same fixtures and diffs every mode. Only contributors need it; installing ccstats never touches Python.
 
 The Rust binary matches the Python output byte for byte, with these intentional differences:
 

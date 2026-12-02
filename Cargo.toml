@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Live status lines and local usage reports for Claude Code, Codex and pi"
-repository = "https://github.com/vortizleon/ccstats-rs"
+repository = "https://github.com/vortizleon/ccstats"
 readme = "README.md"
 publish = false
 

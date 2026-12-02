@@ -79,7 +79,10 @@ run() {
             $(eval echo $envs) "${CCSTATS:-$home/bin/ccstats}" "$@" <"$stdin_file" >"$out.stdout" 2>"$out.stderr")
         echo "rc=$?" >>"$out.stdout"
         # paths differ only by the side's HOME
-        sed -i '' "s#$home#HOME#g" "$out.stdout" "$out.stderr"
+        # (portable: BSD and GNU sed disagree on in-place editing flags)
+        for f in "$out.stdout" "$out.stderr"; do
+            sed "s#$home#HOME#g" "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+        done
     done
     if cmp -s "$work/out/$name.py.stdout" "$work/out/$name.rs.stdout" &&
         { [ "${STDERR_LOOSE:-}" = 1 ] || cmp -s "$work/out/$name.py.stderr" "$work/out/$name.rs.stderr"; }; then
