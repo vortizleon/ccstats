@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""ccstats - local token and tool usage for Claude Code and Codex.
+"""ccstats - local token and tool usage for Claude Code, Codex and pi.
 
-  ccstats init [claude|codex|both]   configure the live status line
+  ccstats init [claude|codex|both|pi]   configure the live status line or pi footer
   ccstats --source claude          Claude Code history, last 24 hours
   ccstats --source codex           Codex history, last 24 hours
+  ccstats --source pi              pi session history, last 24 hours
   ccstats --claude-footer   full Claude Code footer (reads JSON on stdin)
   ccstats --statusline   Claude Code usage row for custom wrappers (reads JSON on stdin)
   ccstats --statusline --source codex   print a local Codex session summary
@@ -15,10 +16,10 @@ Claude Code cost: the statusline payload can contain cost.total_cost_usd. Transc
 so the report estimates it from the token counts and the list prices in ccstats-prices.toml (marked ~).
 Cache writes are priced at the 5-minute rate.
 
-Claude Code token columns come from API usage records, deduplicated by message id.
+Token columns come from local usage records. Codex report input excludes cache reads
+and writes, and reasoning tokens are included in output.
 Columns marked ~ are estimates (chars / 4):
-  ctx~     context loaded: CLAUDE.md/memory files, skill listing, invoked skills,
-           Reads of files under ~/.claude or ~/.agents, MCP instructions, hook output
+  ctx~     context visible in the transcript, such as instructions and skill listings
   tool~    tool inputs + tool results
   re-read~ that content x the API calls after it (what it costs to keep it in context)
 
@@ -41,6 +42,7 @@ from functools import lru_cache
 from pathlib import Path
 
 ROOT = os.path.expanduser("~/.claude/projects")
+PI_FOOTER_NAME = "ccstats-footer.ts"
 HOME = os.path.expanduser("~")
 CTX_DIRS = (os.path.join(HOME, ".claude"), os.path.join(HOME, ".agents"))
 CACHE = os.path.join(HOME, ".claude", "cache", "ccstats")
@@ -53,6 +55,8 @@ STATE_VERSION = 2  # bump when the per-session state layout changes
 
 # Prices live in ccstats-prices.toml next to this script ($ per million tokens). Edit that file, not this one.
 PRICE_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ccstats-prices.toml")
+# The pi footer extension ships next to the script, like the price file.
+PI_FOOTER_SOURCE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "pi-footer.ts")
 
 BOLD = DIM = RESET = CYAN = GREEN = YELLOW = RED = MAGENTA = ""
 
@@ -451,6 +455,11 @@ def report(a):
             S["u"], S["au"] = tok(S), agents_total(S)
             S["cost"], S["unpriced"] = session_cost(S)
             sessions.append(S)
+    return show_sessions(sessions, a, span)
+
+
+def show_sessions(sessions, a, span, source="", flag=""):
+    """Print the session table for any source. source labels the header; flag is the --source part of the hint."""
     sessions.sort(key=lambda S: -S["cost"])
     grand = sum((S["u"] + S["au"] for S in sessions), Counter())
     gcost = sum(S["cost"] for S in sessions)
@@ -458,7 +467,7 @@ def report(a):
     gtools = sum(S["ntools"] + sum(A["ntools"] for A in S["agents"]) for S in sessions)
     unpriced = sum(S["unpriced"] for S in sessions)
 
-    print(f"{BOLD}ccstats{RESET}  {DIM}last {span} · {len(sessions)} sessions · costs are estimates{RESET}\n")
+    print(f"{BOLD}ccstats{RESET}  {DIM}{source}last {span} · {len(sessions)} sessions · costs are estimates{RESET}\n")
     cards = [("COST", f"{GREEN}{BOLD}{money(gcost)}{RESET}"), ("INPUT", h(grand["in"])),
              ("CACHE WRITE", h(grand["cw"])), ("CACHE READ", h(grand["cr"])),
              ("OUTPUT", h(grand["out"])), ("MODEL CALLS", f"{gcalls:,}"), ("TOOL CALLS", f"{gtools:,}")]
@@ -469,7 +478,7 @@ def report(a):
         share = S["cost"] / gcost if gcost else 0
         rows.append([title(S, 36), f"{money(S['cost'])}", bar(share, 10, YELLOW if share > 0.3 else CYAN),
                      f"{share:>4.0%}", f"{len(S['usage'])}", f"{S['ntools']}",
-                     h(S["u"]["cr"]), h(S["u"]["out"]), f"{DIM}{S['id'][:8]}{RESET}"])
+                     h(S["u"]["cr"]), h(S["u"]["out"]), f"{DIM}{S['id']}{RESET}"])
         for A in S["agents"]:
             ac, _ = session_cost(A)
             ash = ac / gcost if gcost else 0
@@ -484,10 +493,125 @@ def report(a):
     if stale_days is None or stale_days > 60:
         print(f"{DIM}price table: last_verified is {'missing' if stale_days is None else f'{stale_days} days old'}"
               f" - check ccstats-prices.toml against the Claude pricing page.{RESET}")
-    print(f"{DIM}details: ccstats --session <id> · tool and context breakdown per session{RESET}")
+    print(f"{DIM}details: ccstats{flag} --session <id-or-prefix> · tool and context breakdown per session{RESET}")
 
     for S in sessions[: a.top]:
         detail(S, a)
+
+
+# pi keeps sessions as JSONL under <agent dir>/sessions, one file per session (see docs/session-format.md in pi).
+def pi_agent_dir():
+    return Path(os.path.expanduser(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent"))
+
+
+def pi_tool_key(name, args):
+    if name == "bash":
+        return "Bash: " + sig(args.get("command", "") if isinstance(args, dict) else "")
+    return name
+
+
+def parse_pi(path, since=0.0):
+    """Read one pi session into the same shape as parse(), so the report and detail tables are shared.
+    Usage is keyed by response id (or entry id) and stored with Claude field names."""
+    S = new_stats()
+    S["id"], S["project"] = path.stem, ""
+    usage, id2tool, loads = S["usage"], {}, []
+
+    def add_usage(key, u, model):
+        usage[key] = {"input_tokens": u.get("input") or 0, "cache_creation_input_tokens": u.get("cacheWrite") or 0,
+                      "cache_read_input_tokens": u.get("cacheRead") or 0, "output_tokens": u.get("output") or 0,
+                      "_model": model or ""}
+
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(r, dict):
+                continue
+            kind = r.get("type")
+            if kind == "session":
+                S["id"] = r.get("id") or S["id"]
+                S["project"] = Path(r.get("cwd") or "").name
+                continue
+            m = r.get("message") or {}
+            if kind == "usage":  # cache warm-ups and similar records: tokens and cost, not a conversation turn
+                tt = ts(r.get("timestamp") or "")
+                if tt is not None and tt >= since:
+                    add_usage(r.get("id"), r.get("usage") or {}, r.get("model"))
+                continue
+            if kind != "message":
+                continue
+            stamp = m.get("timestamp")
+            tt = stamp / 1000 if isinstance(stamp, (int, float)) else ts(r.get("timestamp") or "")
+            if tt is None or tt < since:
+                continue
+            S["start"] = S["start"] or tt
+            S["end"] = tt
+            role, i = m.get("role"), len(usage)
+            if role == "system":  # prompt sections and tool declarations are sent with every call
+                for name, text in (m.get("sections") or {}).items():
+                    loads.append((i, "ctx", f"(pi {name})", est(len(text or ""))))
+                if m.get("toolsAdded"):
+                    loads.append((i, "ctx", "(pi tool definitions)", est(len(json.dumps(m["toolsAdded"])))))
+            elif role == "user":
+                c = m.get("content")
+                texts = [c] if isinstance(c, str) else [b.get("text", "") for b in c or []
+                                                       if isinstance(b, dict) and b.get("type") == "text"]
+                text = next((t for t in texts if t.strip()), "")
+                if S["first"] is None and text.strip() and not text.lstrip().startswith("<"):
+                    S["first"] = text
+            elif role == "assistant":
+                u = m.get("usage") or {}
+                key = m.get("responseId") or r.get("id")
+                if key and any(u.get(k) for k in ("input", "output", "cacheRead", "cacheWrite")):
+                    add_usage(key, u, m.get("model"))
+                    i = len(usage)
+                for b in m.get("content") or []:
+                    if not (isinstance(b, dict) and b.get("type") == "toolCall"):
+                        continue
+                    args = b.get("arguments") or {}
+                    k = pi_tool_key(b.get("name", "?"), args)
+                    id2tool[b.get("id")] = k
+                    S["ntools"] += 1
+                    S["tools"][k] += 1
+                    n = est(len(json.dumps(args)))
+                    S["tool_tok"][k] += n
+                    loads.append((i, "tool", k, n))
+            elif role == "toolResult":
+                k = id2tool.get(m.get("toolCallId"), m.get("toolName") or "?")
+                n = rsize(m.get("content", ""))
+                S["tool_tok"][k] += n
+                loads.append((i, "tool", k, n))
+    total = len(usage)
+    for i, kind, key, k in loads:
+        S[kind + "_carry"][key] += k * max(total - i, 0)
+        if kind == "ctx":
+            S["ctx"][key] += k
+    return S
+
+
+def pi_report(a):
+    since = time.time() - (a.hours * 3600 if a.hours else a.days * 86400)
+    span = f"{a.hours:g} h" if a.hours else f"{a.days:g} d"
+    sessions = []
+    sessions_dir = pi_agent_dir() / "sessions"
+    files = [f for f in sessions_dir.rglob("*.jsonl") if f.stat().st_mtime >= since] if sessions_dir.exists() else []
+    for f in files:
+        try:
+            S = parse_pi(f, since)
+        except OSError:
+            continue
+        if not S["usage"] or (a.session and not S["id"].startswith(a.session)):
+            continue
+        S["u"], S["au"] = tok(S), agents_total(S)
+        S["cost"], S["unpriced"] = session_cost(S)
+        sessions.append(S)
+    if not sessions:
+        print(f"ccstats  pi · no sessions with model calls in the last {span}")
+        return
+    return show_sessions(sessions, a, span, source="pi · ", flag=" --source pi")
 
 
 def detail(S, a):
@@ -498,9 +622,13 @@ def detail(S, a):
     print(f"{DIM}plugins available{RESET} {', '.join(sorted(S['plugins_avail'])) or '-'}")
     print(f"{DIM}plugins / MCP used{RESET} {', '.join(sorted(S['plugins_used'])) or '-'}\n")
 
+    detail_tables(S, a)
+
+
+def detail_tables(S, a):
     print(f"{BOLD}Context loaded{RESET}")
     top_ctx = S["ctx_carry"].most_common(a.rows)
-    peak = max((v for _, v in top_ctx), default=1)
+    peak = max((v for _, v in top_ctx), default=0) or 1
     table(["SOURCE", "LOADED~", "RE-READ~", ""],
           [[clip_left(k, 60), h(S["ctx"][k]), h(v), bar(v / peak, 12, MAGENTA)] for k, v in top_ctx],
           "lrrl")
@@ -511,6 +639,30 @@ def detail(S, a):
     table(["TOOL", "CALLS", "IO~", "RE-READ~", ""],
           [[k[:44], f"{v:,}", h(S["tool_tok"][k]), h(S["tool_carry"][k]), bar(v / peak, 12)] for k, v in top_t],
           "lrrrl")
+
+
+def next_prompt_estimate(data, ttl):
+    """With a cold cache, the next prompt re-writes the whole context at the cache-write price.
+    Context = input + cache write + cache read + output of the last API call (the output joins the context).
+    Returns (tokens, dollars) or None when there is no transcript, no priced model, or no call yet."""
+    p = data.get("transcript_path") or ""
+    if not os.path.exists(p):
+        return None
+    st = state_for(data.get("session_id") or os.path.basename(p)[:-6], p, subs=False)
+    use = list(st["main"]["usage"].values())
+    if not use:
+        return None
+    inn, cw, cr, out, model = use[-1]
+    tokens = inn + cw + cr + out
+    price = price_for(model)
+    if price is None:
+        return None
+    tier = price.get("long")
+    if tier and tokens > tier["over"]:
+        price = tier
+    # 5-minute cache writes cost the table's cw rate; 1-hour writes cost twice the input rate.
+    rate = price["in"] * 2 if str(ttl).startswith("1h") else price["cw"]
+    return tokens, tokens * rate / 1e6
 
 
 def claude_footer_header(data):
@@ -534,6 +686,10 @@ def claude_footer_header(data):
             fields.append(f"cache {ttl} warm, {minutes}m{seconds}s left")
         else:
             fields.append(f"cache {ttl} cold")
+            est = next_prompt_estimate(data, ttl)
+            if est is not None:
+                tokens, dollars = est
+                fields.append(f"next prompt ~${dollars:.2f} (re-writes {h(tokens)} tokens)")
 
     return " | ".join(fields)
 
@@ -604,6 +760,20 @@ CODEX_TOKENS = {
 }
 CODEX_USAGE_LABELS = {label: label for label in CODEX_TOKENS.values()}
 CODEX_FOOTER_URI = "ui://ccstats/footer"
+CODEX_TOOL_CALLS = {"function_call", "custom_tool_call", "web_search_call"}
+CODEX_TOOL_RESULTS = {"function_call_output", "custom_tool_call_output"}
+CODEX_CONTEXT_TAGS = {
+    "environment_context": "(environment context)",
+    "permissions": "(permissions)",
+    "skills_instructions": "(skill listing)",
+    "tools": "(tool instructions)",
+    "user_instructions": "(user instructions)",
+}
+CODEX_EXEC_TOOLS = {
+    "exec_command": "shell", "write_stdin": "shell session", "apply_patch": "edit",
+    "web__run": "web", "view_image": "view image", "create_goal": "create goal",
+    "get_goal": "get goal", "update_goal": "update goal",
+}
 
 
 def codex_home():
@@ -626,12 +796,68 @@ def codex_parent(meta):
     return None
 
 
-def parse_codex(path, since=0):
+def codex_tool_key(payload, arguments):
+    name = payload.get("name") or payload["type"]
+    if name == "exec_command":
+        try:
+            command = json.loads(arguments).get("cmd")
+        except (ValueError, AttributeError, TypeError):
+            command = None
+        if isinstance(command, str):
+            return f"exec_command: {sig(command)}"
+    if name == "exec" and payload["type"] == "custom_tool_call" and isinstance(arguments, str):
+        # A wrapper call is still one model tool call, even when it invokes multiple tools.
+        names = sorted({CODEX_EXEC_TOOLS.get(tool, tool) for tool in
+                        re.findall(r"\btools\.([a-zA-Z_]\w*)\s*\(", arguments)
+                        if tool in CODEX_EXEC_TOOLS or "__" in tool})
+        if names:
+            return f"exec: {' + '.join(names)}"
+    return name
+
+
+def codex_size(value):
+    if isinstance(value, str):
+        return est(len(value))
+    if isinstance(value, list):
+        return sum(1600 if isinstance(part, dict) and part.get("type") in ("image", "input_image")
+                   else codex_size(part.get("text", part) if isinstance(part, dict) else part)
+                   for part in value)
+    return rsize(value)
+
+
+def codex_message(session, payload):
+    role = payload.get("role")
+    if role not in ("system", "developer", "user"):
+        return None
+    text = "\n".join(part["text"] for part in payload.get("content") or []
+                     if isinstance(part, dict) and isinstance(part.get("text"), str)).strip()
+    if not text:
+        return None
+    tag = re.match(r"<([\w-]+)(?:\s|>)", text)
+    key = CODEX_CONTEXT_TAGS.get(tag[1]) if tag else None
+    if role != "user":
+        return key or f"({role} instructions)", est(len(text))
+    if key:
+        return key, est(len(text))
+    if session["first"] is None and not text.startswith("<image"):
+        session["first"] = text
+    return None
+
+
+def codex_new_input(usage):
+    return max(0, usage["input"] - usage["cache read"] - usage["cache write"])
+
+
+def parse_codex(path, since=0, details=False):
     session = {"id": "", "project": "", "model": "", "parent": None, "started": 0, "usage": Counter(),
                "tools": Counter(), "calls": 0, "context": None, "cache_hits": 0, "last_cache": None,
                "spawned": set()}
+    if details:
+        session.update(title=None, first=None, ctx=Counter(), ctx_carry=Counter(),
+                       tool_tok=Counter(), tool_carry=Counter(), cost=0.0, unpriced=0)
+    loads = []
     responses = set()
-    tool_calls = set()
+    tool_calls = {}
     previous_total = None
     has_usage_records = False
     history_start = None
@@ -654,19 +880,39 @@ def parse_codex(path, since=0):
                     session["parent"] = codex_parent(payload)
                     session["started"] = timestamp
                     history_start = payload.get("subagent_history_start_ordinal")
+                    if details:
+                        session["title"] = payload.get("agent_nickname")
+                        instructions = payload.get("base_instructions")
+                        if isinstance(instructions, dict):
+                            instructions = instructions.get("text")
+                        if isinstance(instructions, str) and instructions:
+                            loads.append((0, "ctx", "(base instructions)", est(len(instructions))))
                 continue
             ordinal = record.get("ordinal")
             if history_start is not None and ordinal is not None and ordinal < history_start:
                 continue
             if kind == "turn_context":
                 session["model"] = payload.get("model") or session["model"]
-            if kind == "response_item" and payload.get("type") in ("function_call", "custom_tool_call", "web_search_call"):
+            if kind == "response_item":
+                item = payload.get("type")
                 call_id = payload.get("call_id") or payload.get("id")
-                if not call_id or call_id not in tool_calls:
-                    if in_window:
-                        session["tools"][payload.get("name") or payload["type"]] += 1
+                if item in CODEX_TOOL_CALLS and (not call_id or call_id not in tool_calls):
+                    arguments = payload.get("arguments", payload.get("input", payload.get("action", "")))
+                    key = codex_tool_key(payload, arguments) if details else payload.get("name") or item
                     if call_id:
-                        tool_calls.add(call_id)
+                        tool_calls[call_id] = key
+                    if in_window:
+                        session["tools"][key] += 1
+                        if details:
+                            loads.append((session["calls"] + 1, "tool", key, codex_size(arguments)))
+                elif details and item in CODEX_TOOL_RESULTS and in_window:
+                    key = tool_calls.get(call_id)
+                    if key:
+                        loads.append((session["calls"], "tool", key, codex_size(payload.get("output", ""))))
+                elif details and item == "message":
+                    context = codex_message(session, payload)
+                    if in_window and context:
+                        loads.append((session["calls"], "ctx", *context))
             if kind == "event_msg" and in_window and payload.get("type") == "collab_agent_spawn_end":
                 if child_id := payload.get("new_thread_id"):
                     session["spawned"].add(child_id)
@@ -695,11 +941,22 @@ def parse_codex(path, since=0):
             else:
                 continue
             if in_window:
-                session["usage"].update({label: usage.get(key) or 0 for key, label in CODEX_TOKENS.items()})
+                counts = Counter({label: usage.get(key) or 0 for key, label in CODEX_TOKENS.items()})
+                session["usage"].update(counts)
                 session["calls"] += 1
                 session["context"] = usage.get("input_tokens")
                 session["last_cache"] = usage.get("cached_input_tokens")
                 session["cache_hits"] += bool(session["last_cache"])
+                if details:
+                    cost = entry_cost(payload.get("model") or session["model"], codex_new_input(counts),
+                                      counts["cache write"], counts["cache read"], counts["output"])
+                    if cost is None:
+                        session["unpriced"] += 1
+                    else:
+                        session["cost"] += cost
+    for index, kind, key, size in loads:
+        session["ctx" if kind == "ctx" else "tool_tok"][key] += size
+        session[kind + "_carry"][key] += size * max(session["calls"] - index, 0)
     return session
 
 
@@ -737,45 +994,138 @@ def codex_top_tool(tools):
     return f"{top[0][0]} ({top[0][1]}×)" if top else "–"
 
 
+def codex_titles():
+    titles = {}
+    try:
+        with (codex_home() / "session_index.jsonl").open(encoding="utf-8", errors="replace") as index:
+            for line in index:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and isinstance(record.get("id"), str):
+                    name = record.get("thread_name")
+                    if isinstance(name, str) and name.strip():
+                        titles[record["id"]] = name
+    except OSError:
+        pass
+    return titles
+
+
+def codex_session_rows(s, sessions, children, seen, depth=0):
+    seen.add(s["id"])
+    yield s, depth
+    for child in sorted(children.get(s["id"], ()), key=lambda key: (-codex_volume(sessions[key]), key)):
+        if child not in seen:
+            yield from codex_session_rows(sessions[child], sessions, children, seen, depth + 1)
+
+
+def codex_volume(session):
+    usage = session["usage"]
+    return usage["input"] + usage["output"]
+
+
 def codex_report(a):
     seconds = a.hours * 3600 if a.hours else a.days * 86400
     since = time.time() - seconds
-    sessions = []
-    children = defaultdict(set)
+    sessions, parents, spawned_by = {}, {}, {}
+    titles = codex_titles()
     for path, _ in codex_rollouts(since).values():
         try:
-            session = parse_codex(path, since)
+            s = parse_codex(path, since, details=True)
         except OSError:  # Codex can move a transcript when archiving it
             continue
-        if session["parent"] and (session["started"] >= since or session["calls"] or session["tools"]):
-            children[session["parent"]].add(session["id"])
-        children[session["id"]].update(session["spawned"])
-        if session["calls"] or session["tools"] or session["spawned"]:
-            sessions.append(session)
+        thread_id = s["id"] or path.stem[-36:]
+        s["id"] = thread_id
+        if s["parent"] and (s["started"] >= since or s["calls"] or s["tools"] or s["spawned"]):
+            parents[thread_id] = s["parent"]
+        for child in s["spawned"]:
+            spawned_by[child] = thread_id
+        if s["calls"] or s["tools"] or s["spawned"]:
+            label = titles.get(thread_id) or s["title"] or s["first"] or s["project"] or "(no prompt)"
+            s["title"] = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", label).split())
+            sessions[thread_id] = s
+    parents = {**spawned_by, **parents}
+    children = defaultdict(set)
+    for child, parent in parents.items():
+        children[parent].add(child)
+    subagent_ids = set(parents)
     if a.session:
-        selected = {s["id"] for s in sessions if s["id"].startswith(a.session)}
-        selected.update(thread_id for thread_id in children if thread_id.startswith(a.session))
-        subagents = set().union(*(codex_descendants(thread_id, children) for thread_id in selected))
-        sessions = [s for s in sessions if s["id"] in selected or s["id"] in subagents]
-    else:
-        subagents = set().union(*children.values())
-    sessions.sort(key=lambda s: s["usage"]["input"] + s["usage"]["output"], reverse=True)
-    totals = sum((s["usage"] for s in sessions), Counter())
-    tools = sum((s["tools"] for s in sessions), Counter())
+        selected = {key for key in sessions.keys() | children.keys() if key.startswith(a.session)}
+        selected.update(set().union(*(codex_descendants(key, children) for key in selected)))
+        sessions = {key: s for key, s in sessions.items() if key in selected}
+        subagent_ids.intersection_update(selected)
+
+    active_children = {key: ids & sessions.keys() for key, ids in children.items()}
+    roots = [key for key in sessions if parents.get(key) not in sessions]
+    roots.sort(key=lambda key: (-sum(codex_volume(sessions[x]) for x in
+                                   {key} | codex_descendants(key, active_children)), key))
+    totals = sum((s["usage"] for s in sessions.values()), Counter())
+    calls = sum(s["calls"] for s in sessions.values())
+    gcost = sum(s["cost"] for s in sessions.values())
+    unpriced = sum(s["unpriced"] for s in sessions.values())
+    priced = calls > unpriced
+    hits = sum(s["cache_hits"] for s in sessions.values())
     span = f"{a.hours:g} h" if a.hours else f"{a.days:g} d"
-    print(f"{BOLD}ccstats{RESET}  Codex · last {span} · {len(sessions)} threads")
-    print(f"{codex_usage_line(totals, CODEX_USAGE_LABELS) or 'No token usage recorded'}"
-          f" · {sum(s['cache_hits'] for s in sessions)}/{sum(s['calls'] for s in sessions)} requests hit cache")
-    print(f"{tools.total()} tool calls · {len(tools)} tools · top tool {codex_top_tool(tools)}"
-          f" · {len(subagents)} subagents\n")
-    table(["PROJECT", "INPUT", "CACHE READ", "OUTPUT", "CALLS", "TOOL CALLS", "SUBAGENTS", "ID"],
-          [[clip_left(s["project"] or "–", 24), h(s["usage"]["input"]), h(s["usage"]["cache read"]),
-            h(s["usage"]["output"]), str(s["calls"]), str(s["tools"].total()),
-            str(len(codex_descendants(s["id"], children))), s["id"][:8]]
-           for s in sessions], "lrrrrrrl")
-    for s in sessions[:a.top]:
-        print(f"\n{s['id']}  {s['model'] or 'Codex'}")
-        table(["TOOL", "CALLS"], [[name, str(count)] for name, count in s["tools"].most_common(a.rows)], "lr")
+    cards = [("COST~", f"{GREEN}{BOLD}{money(gcost)}{RESET}")] if priced else []
+    cards.append(("INPUT", h(codex_new_input(totals))))
+    if totals["cache write"]:
+        cards.append(("CACHE WRITE", h(totals["cache write"])))
+    cards += [("CACHE READ", h(totals["cache read"])), ("OUTPUT", h(totals["output"])),
+              ("REASONING", h(totals["reasoning"])), ("MODEL CALLS", f"{calls:,}"),
+              ("TOOL CALLS", f"{sum(s['tools'].total() for s in sessions.values()):,}")]
+
+    rows, seen, detail_ids = [], set(), []
+    volume = totals["input"] + totals["output"]
+    # The fallback also keeps transcripts visible if their parent metadata contains a cycle.
+    for root in roots + sorted(sessions.keys() - set(roots), key=lambda key: (-codex_volume(sessions[key]), key)):
+        if root in seen:
+            continue
+        detail_ids.append(root)
+        for s, depth in codex_session_rows(sessions[root], sessions, active_children, seen):
+            share = codex_volume(s) / volume if volume else 0
+            indent = "  " * min(depth, 3) + "↳ " if depth else ""
+            row = [indent + title(s, 36 - len(indent))]
+            if priced:
+                row.append(money(s["cost"] if s["calls"] > s["unpriced"] else None))
+            row += [bar(share, 10, DIM if depth else YELLOW if share > 0.3 else CYAN),
+                    f"{share:>4.0%}", f"{s['calls']:,}", f"{s['tools'].total():,}",
+                    h(s["usage"]["cache read"]), h(s["usage"]["output"]), s["id"]]
+            rows.append([f"{DIM}{value}{RESET}" for value in row] if depth else row)
+
+    session_label = "session" if len(detail_ids) == 1 else "sessions"
+    subagent_label = "subagent thread" if len(subagent_ids) == 1 else "subagent threads"
+    print(f"{BOLD}ccstats{RESET}  {DIM}Codex · last {span} · {len(detail_ids)} {session_label}"
+          f" · {len(subagent_ids)} {subagent_label}{RESET}\n")
+    print("   ".join(f"{DIM}{key}{RESET} {value}" for key, value in cards))
+    if calls:
+        print(f"{DIM}CACHE HITS {hits:,}/{calls:,}{RESET}")
+    print()
+    if not rows:
+        print("No matching Codex activity.")
+        return
+    table(["SESSION"] + (["COST~"] if priced else []) +
+          ["TOKEN SHARE", "", "CALLS", "TOOLS", "CACHE READ", "OUTPUT", "ID"],
+          rows, "l" + ("r" if priced else "") + "lrrrrrl")
+    if unpriced:
+        print(f"\n{DIM}Model calls without a configured price in ccstats-prices.toml  {unpriced:,}{RESET}")
+    if priced:
+        stale_days = prices_age_days()
+        if stale_days is None or stale_days > 60:
+            age = "missing" if stale_days is None else f"{stale_days} days old"
+            print(f"{DIM}price table: last_verified is {age} in ccstats-prices.toml.{RESET}")
+    print(f"{DIM}details: ccstats --source codex --session <id-or-prefix> · tool and context breakdown per session{RESET}")
+
+    for key in detail_ids[:a.top]:
+        s = sessions[key]
+        subagents = codex_descendants(key, children)
+        tokens = sum(codex_volume(sessions[child]) for child in subagents if child in sessions)
+        fields = [f"{DIM}project{RESET} {s['project'] or '–'}", f"{DIM}model{RESET} {s['model'] or 'Codex'}"]
+        if s["calls"] > s["unpriced"]:
+            fields.append(f"{DIM}cost{RESET} {GREEN}{money(s['cost'])}{RESET} (est.)")
+        fields.append(f"{DIM}subagents{RESET} {len(subagents)} ({h(tokens)} tokens)")
+        print(f"\n\n{BOLD}{title(s, 80)}{RESET}  {DIM}{key}{RESET}\n" + "   ".join(fields) + "\n")
+        detail_tables(s, a)
 
 
 @lru_cache(maxsize=4096)
@@ -1032,6 +1382,7 @@ def init_claude(executable, replace, guard_hook):
         print("Claude Code: kept your existing status line. Use --replace to select ccstats.")
     else:
         settings["statusLine"] = {**(current or {}), "type": "command", "command": f"{launcher} --claude-footer"}
+        settings["statusLine"].setdefault("refreshInterval", 5)
         print("Claude Code: selected the ccstats status line.")
 
     if guard_hook:
@@ -1134,9 +1485,36 @@ def init_codex(executable, replace):
     print("Codex: selected the ccstats footer.")
 
 
+def init_pi(replace):
+    """Copy the footer extension into pi's extensions folder. pi loads every .ts file there, and two footers
+    would fight over the status area, so an existing footer is kept unless --replace renames it aside."""
+    if not os.path.exists(PI_FOOTER_SOURCE):
+        raise ValueError("pi-footer.ts must sit next to ccstats (see the install notes in README.md)")
+    wanted = Path(PI_FOOTER_SOURCE).read_text(encoding="utf-8")
+    ext_dir = pi_agent_dir() / "extensions"
+    target = ext_dir / PI_FOOTER_NAME
+    rivals = []
+    for f in sorted(ext_dir.glob("*.ts")) if ext_dir.exists() else []:
+        if f.name != PI_FOOTER_NAME and "setFooter" in f.read_text(encoding="utf-8", errors="replace"):
+            rivals.append(f)
+    if rivals and not replace:
+        names = ", ".join(f.name for f in rivals)
+        print(f"pi: kept your existing footer ({names}). Use --replace to select ccstats.")
+        return
+    if not rivals and target.exists() and target.read_text(encoding="utf-8") == wanted:
+        print("pi: the ccstats footer is already selected.")
+        return
+    stamp = datetime.now().strftime("%Y%m%d")
+    for f in rivals:
+        f.rename(f.with_name(f"{f.name}.bak-{stamp}"))  # pi only loads *.ts, so the backup is inert
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    target.write_text(wanted, encoding="utf-8")
+    print(f"pi: selected the ccstats footer ({target}). Restart pi to load it.")
+
+
 def init(argv):
     parser = argparse.ArgumentParser(prog="ccstats init", description="Configure the live status line.")
-    parser.add_argument("target", nargs="?", choices=("claude", "codex", "both"))
+    parser.add_argument("target", nargs="?", choices=("claude", "codex", "both", "pi"))
     parser.add_argument("--guard", action="store_true", help="also enable the Claude Code repeat-command prompt")
     parser.add_argument("--replace", action="store_true", help="replace an existing status line")
     args = parser.parse_args(argv)
@@ -1144,15 +1522,15 @@ def init(argv):
     if target is None:
         if not sys.stdin.isatty():
             parser.error("choose claude, codex, or both")
-        print("1. Claude Code\n2. Codex\n3. Both")
+        print("1. Claude Code\n2. Codex\n3. Both\n4. pi")
         try:
-            choice = input("Select a client [1–3]: ").strip()
+            choice = input("Select a client [1–4]: ").strip()
         except (EOFError, KeyboardInterrupt):
             return 1
-        target = {"1": "claude", "2": "codex", "3": "both"}.get(choice)
+        target = {"1": "claude", "2": "codex", "3": "both", "4": "pi"}.get(choice)
         if target is None:
-            parser.error("choose 1, 2, or 3")
-    if target == "codex" and args.guard:
+            parser.error("choose 1, 2, 3, or 4")
+    if target in ("codex", "pi") and args.guard:
         parser.error("--guard is available for claude or both")
 
     executable = Path(sys.argv[0]).absolute()
@@ -1163,8 +1541,10 @@ def init(argv):
         try:
             if client == "claude":
                 init_claude(executable, args.replace, args.guard)
-            else:
+            elif client == "codex":
                 init_codex(executable, args.replace)
+            else:
+                init_pi(args.replace)
         except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError) as exc:
             print(f"ccstats init ({client}): {str(exc) or 'timed out'}", file=sys.stderr)
             failed = True
@@ -1179,8 +1559,8 @@ if __name__ == "__main__":
     ap.add_argument("--hours", type=float)
     ap.add_argument("--top", type=int, default=3, help="sessions to break down (default 3)")
     ap.add_argument("--rows", type=int, default=15, help="rows per breakdown table")
-    ap.add_argument("--session", help="only this session id (prefix ok)")
-    ap.add_argument("--source", choices=("claude", "codex"), default="claude",
+    ap.add_argument("--session", help="filter by session ID or prefix")
+    ap.add_argument("--source", choices=("claude", "codex", "pi"), default="claude",
                     help="client to report on (default: claude)")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--statusline", action="store_true")
@@ -1195,6 +1575,8 @@ if __name__ == "__main__":
         ap.error("--guard requires Claude Code")
     if a.claude_footer and a.source != "claude":
         ap.error("--claude-footer requires Claude Code")
+    if a.source == "pi" and (a.statusline or a.codex_mcp):
+        ap.error("--statusline and --codex-mcp do not support --source pi (use ccstats init pi for the footer)")
     try:
         if a.codex_mcp:
             codex_mcp()
@@ -1206,6 +1588,6 @@ if __name__ == "__main__":
             guard()
         else:
             use_color(sys.stdout.isatty() and not os.environ.get("NO_COLOR"))
-            codex_report(a) if a.source == "codex" else report(a)
+            codex_report(a) if a.source == "codex" else pi_report(a) if a.source == "pi" else report(a)
     except BrokenPipeError:
         pass

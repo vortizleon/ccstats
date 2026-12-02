@@ -29,7 +29,7 @@ download() {
     fi
 }
 
-for asset in ccstats ccstats-prices.toml; do
+for asset in ccstats ccstats-prices.toml pi-footer.ts; do
     download "$asset" && [ -s "$tmp/$asset" ] \
         || fail "could not download $asset from $repo at $ref. For private access, set CCSTATS_GITHUB_TOKEN."
 done
@@ -37,10 +37,11 @@ done
 mkdir -p "$bin_dir"
 install -m 644 "$tmp/ccstats-prices.toml" "$bin_dir/ccstats-prices.toml"
 install -m 755 "$tmp/ccstats" "$bin_dir/ccstats"
+install -m 644 "$tmp/pi-footer.ts" "$bin_dir/pi-footer.ts"
 
 echo "Installed ccstats ($ref) to $bin_dir"
 case ":$PATH:" in
     *":$bin_dir:"*) ;;
     *) echo "Add it to PATH: export PATH=\"$bin_dir:\$PATH\"" ;;
 esac
-echo "Next: ccstats init claude, ccstats init codex, or ccstats init both"
+echo "Next: ccstats init claude, ccstats init codex, ccstats init pi, or ccstats init both"
