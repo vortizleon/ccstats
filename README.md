@@ -4,33 +4,45 @@ Live status lines and local usage reports for Claude Code, Codex and pi.
 
 ## Install and set up
 
-Requires Python 3.13+. The Codex footer requires a CLI with custom status-line support (tested on 0.173.0).
+ccstats is a single Rust binary. It needs no Python: the Python 3.13 requirement of the original script does not apply to it. Building needs Rust 1.88 or newer (edition 2024); install it with [rustup](https://rustup.rs). The Codex footer requires a CLI with custom status-line support (tested on 0.173.0).
 
-Download and run the installer with curl.
+Install with cargo from a clone:
 
 ```sh
-curl -fsSLo ccstats-install.sh \
-  https://raw.githubusercontent.com/vortizleon/ccstats/main/install.sh \
-  && sh ccstats-install.sh
+git clone https://github.com/vortizleon/ccstats-rs.git
+cd ccstats-rs
+cargo install --path .
+ccstats init
 ```
 
-This installs `ccstats` and `ccstats-prices.toml` into `~/.local/bin` (override with `CCSTATS_BIN_DIR`, or pick a branch with `CCSTATS_REF`). Then run `ccstats init`.
-
-Manual install from a clone:
+This puts `ccstats` in `~/.cargo/bin`. Or copy a release build into `~/.local/bin`, with the price file and the pi footer next to it:
 
 ```sh
-git clone https://github.com/vortizleon/ccstats.git
-cd ccstats
+cargo build --release
 mkdir -p "$HOME/.local/bin"
-install -m 755 ccstats "$HOME/.local/bin/ccstats"
+install -m 755 target/release/ccstats "$HOME/.local/bin/ccstats"
 install -m 644 ccstats-prices.toml "$HOME/.local/bin/ccstats-prices.toml"
 install -m 644 pi-footer.ts "$HOME/.local/bin/pi-footer.ts"
 "$HOME/.local/bin/ccstats" init
 ```
 
-The price file and `pi-footer.ts` must sit next to the script.
+The binary reads `ccstats-prices.toml` and `pi-footer.ts` from its own directory (symlinks resolved), like the Python script did. When a file is not there, it uses the copy built into the binary, so `cargo install` works without extra files. To use edited prices, put your `ccstats-prices.toml` next to the binary or rebuild.
+
+If you used the Python version before, rerun `ccstats init` for each client after installing. Footers that already point at a `ccstats` command are updated to the new path, and the statusline cache in `~/.claude/cache/ccstats` keeps working.
 
 Developing on ccstats? See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Python reference
+
+The original Python script (`ccstats`, Python 3.13+) stays in this repository as the behavioural reference until parity is signed off. `tests/parity/run.sh` runs both on the same fixtures and diffs every mode. `install.sh` still installs that Python version from `vortizleon/ccstats`.
+
+The Rust binary matches the Python output byte for byte, with these intentional differences:
+
+- Help and usage text is always plain. Python 3.14's argparse colours it on a terminal and wraps it to the terminal width.
+- Errors that make Python print a traceback (invalid JSON on stdin, `CCSTATS_REPEAT_LIMIT` set to 0 or to a non-number) print one `ccstats: ...` line instead. The exit status is the same.
+- Error text that comes from the operating system or a JSON/TOML parser (for example, a broken `settings.json` or `config.toml` during `init`) is worded differently.
+- Malformed records that would crash the Python script (for example, a transcript line that is a JSON array, or a field of an unexpected type) are skipped or treated as empty.
+- When `ccstats-prices.toml` or `pi-footer.ts` is missing next to the binary, the built-in copy is used. Python treated a missing price file as "no prices".
 
 ---
 
@@ -86,7 +98,7 @@ Reports run offline. Claude Code report costs are estimates. The live Codex foot
 
 ## Cost estimates and prices
 
-Transcripts have no cost, so Claude Code report costs (marked `~`) multiply token counts by the list prices in `ccstats-prices.toml`. Edit that file to change prices; do not edit the script.
+Transcripts have no cost, so Claude Code report costs (marked `~`) multiply token counts by the list prices in `ccstats-prices.toml`. Edit that file to change prices; do not edit the source. The copy next to the binary takes precedence over the one built into it.
 
 - Unknown models are left out and reported as unpriced. They are never guessed from a similar name.
 - The report warns when `last_verified` is more than 60 days old.
