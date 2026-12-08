@@ -640,6 +640,9 @@ fn detail(s: &Stats, a: &ReportArgs) {
         d = dim(),
         r = reset()
     ));
+    if let Some(live) = crate::live::line(&s.id) {
+        out(&live);
+    }
     let join = |set: &BTreeSet<String>| {
         if set.is_empty() {
             "-".to_string()
