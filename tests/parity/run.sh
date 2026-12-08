@@ -168,6 +168,7 @@ run codex_statusline_b - CODEX_HOME=\$home/codex-b -- --statusline --source code
 run codex_statusline_env - CODEX_THREAD_ID=019a0000-0000-7000-8000-00000000000b -- --statusline --source codex
 run codex_statusline_none - -- --statusline --source codex --session zzz
 run codex_mcp \$home/payloads/mcp.jsonl -- --codex-mcp
+run codex_mcp_auto \$home/payloads/mcp.jsonl CCSTATS_PLAN= -- --codex-mcp
 
 # ---- pi reports
 run pi_default - -- --source pi

@@ -294,6 +294,13 @@ with open(os.path.join(pay, "mcp.jsonl"), "w") as fh:
         "garbage",
         {"jsonrpc": "2.0", "id": None, "method": "ping", "params": [1]},
         {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": "str"},
+        {"jsonrpc": "2.0", "id": 15, "method": "resources/read", "params": {"uri": "ui://ccstats/footer", "_meta": {"com.openai/codex-statusline-state": {
+            "account": {"rate_limits": [{"limit_id": "codex",
+                "primary_limit": {"used_percent": 42, "window_minutes": 300, "resets_at": None},
+                "secondary_limit": {"used_percent": 51, "window_minutes": 10080, "resets_at": None}}]},
+            "thread": {"model": {"display_name": "GPT-6.2 Sol", "provider": "openai", "reasoning_level": "medium", "service_tier": "fast"},
+                       "usage": {"context": {"used_tokens": 64000, "used_percentage": 25}, "cost": {"total_credits": 18.5}}}
+        }}}},
     ]:
         fh.write(req if req == "garbage" else json.dumps(req))
         fh.write("\n")

@@ -59,7 +59,14 @@ pi loads every extension in that folder, and two footers would fight over the st
 
 ## Codex
 
-`ccstats init codex` registers ccstats as the Codex CLI footer provider. Codex needs a CLI with custom status-line support (tested on 0.173.0). Restart Codex to load it.
+`ccstats init codex` registers ccstats as the Codex CLI footer provider. Custom MCP status lines are available from Codex CLI 0.171.0 with `tui_extensions_statusline`. Restart Codex to load the provider.
+
+- **ChatGPT subscription**. The footer uses the same `5h limit 42%`, `this session ~22%` and `full in ~26m at this pace` syntax as Claude. The 5-hour reset appears at 80% used, and the 7-day window and its reset appear at 50%. Each window is shown when Codex supplies it. The session estimate starts when ccstats first sees the current 5-hour window in that thread and can include usage from other threads on the same account. A new window or a restart of the provider starts a fresh estimate. The second row shows model calls, tool calls, the top three tools, agents, and any credits that Codex reports.
+- **API**. The second row shows new input, cache writes, cache reads, and output. Codex can supply an estimated USD total for eligible accounts. When available, ccstats displays it with `~$`.
+
+`CCSTATS_PLAN=subscription` or `CCSTATS_PLAN=api` overrides detection, as with Claude. Set it in the environment of the MCP server. With the OpenAI provider, ccstats infers subscription from the account's Codex quota or reported thread credits and remembers it for the thread while the provider runs. Before any of those signals arrive, ccstats uses the API layout.
+
+Both layouts show model reasoning effort and Fast mode when reported. Codex's [native status line](https://learn.chatgpt.com/docs/developer-commands?surface=cli) also offers items like Git and PR status, paths, and thread metadata. The [custom provider snapshot](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/skills/src/assets/samples/create-statusline/references/statusline.d.ts) supplies account windows, context, token splits, optional estimated cost and credits, and permissions. Prompt-cache expiration and extra-usage billing are outside that snapshot. The `--statusline --source codex` command reads local transcripts and can show the last cache hit or miss.
 
 ### Times are durations, not clock times
 

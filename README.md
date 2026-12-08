@@ -188,7 +188,7 @@ Coming from the Python version? Rerun `ccstats init` for each client. Footers th
 
 ## Codex and pi
 
-- **Codex**: `ccstats init codex` registers ccstats as the Codex CLI footer. It shows the model and context percentage, then a usage breakdown and the active permissions mode. `ccstats --statusline --source codex` prints a fuller summary of the current or latest thread: distinct tools, the top tool, and whether the last request hit the cache.
+- **Codex**. `ccstats init codex` registers the Codex CLI footer. It shows model, effort, context, and permissions, with ChatGPT account limits or an API token breakdown depending on how you connected. `ccstats --statusline --source codex` reads local transcripts and shows distinct tools, the top tool, and whether the last request hit the cache.
 - **pi**: `ccstats init pi` installs the same two-row footer as Claude Code as a pi extension. Reports read `~/.pi/agent/sessions`.
 
 Per-client details, including how `--replace` handles an existing footer, are in [docs/footers.md](docs/footers.md).
