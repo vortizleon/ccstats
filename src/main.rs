@@ -7,6 +7,7 @@ mod init;
 mod pi;
 mod prices;
 mod py;
+mod skills;
 mod state;
 mod statusline;
 mod util;

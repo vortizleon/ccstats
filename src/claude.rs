@@ -3,6 +3,7 @@
 use crate::cli::ReportArgs;
 use crate::prices;
 use crate::py::{self, get, get_str, get_truthy, truthy, truthy_opt};
+use crate::skills::{self, SkillLoad};
 use crate::util::{
     self, Counter, bar, bold, clip_left, cyan, dim, est, green, h, magenta, money, out, pct4,
     reset, table, title, yellow,
@@ -72,6 +73,8 @@ pub struct Stats {
     pub ctx_carry: Counter,
     pub plugins_avail: BTreeSet<String>,
     pub plugins_used: BTreeSet<String>,
+    /// Skill bodies loaded into context, in order, with their version hash.
+    pub skill_loads: Vec<SkillLoad>,
     pub agents: Vec<Stats>,
     pub cost: f64,
     pub unpriced: i64,
@@ -187,12 +190,67 @@ fn usage_of(u: &Value, model: &Value) -> Usage {
     }
 }
 
+type SkillCalls = IndexMap<String, (String, String, Option<String>)>;
+
+/// The Skill call an isMeta message belongs to, by its sourceToolUseID.
+fn skill_call_of<'a>(
+    r: &Value,
+    calls: &'a SkillCalls,
+) -> Option<&'a (String, String, Option<String>)> {
+    let id = get_truthy(r, "sourceToolUseID")?;
+    calls.get(&py::value_key(Some(id)))
+}
+
+/// Record a skill body and return the tool key to file its context load under.
+///
+/// The body is matched to its Skill call by sourceToolUseID. Older transcripts have no such
+/// field: then the most recent Skill call is used, as before. Matching by id keeps two Skill
+/// calls in one model response apart, which the fallback cannot.
+fn skill_body(
+    r: &Value,
+    last_skill: &mut Option<String>,
+    calls: &mut SkillCalls,
+    text: &str,
+    ts: f64,
+    s: &mut Stats,
+) -> Option<String> {
+    // A matched call is used up, so a body split over several text blocks counts once.
+    let matched = get_truthy(r, "sourceToolUseID")
+        .and_then(|id| calls.shift_remove(&py::value_key(Some(id))));
+    let (key, name, args) = match matched {
+        Some((key, name, args)) => {
+            if last_skill.as_deref() == Some(key.as_str()) {
+                last_skill.take();
+            }
+            (key, name, args)
+        }
+        None => {
+            let key = last_skill.take()?;
+            let name = key.strip_prefix("Skill: ").unwrap_or(&key).to_string();
+            (key, name, None)
+        }
+    };
+    let body = skills::normalise(text, args.as_deref());
+    s.skill_loads.push(SkillLoad {
+        name,
+        hash: skills::hash(&body),
+        call: s.usage.len(),
+        tokens: est(text.chars().count()),
+        ts,
+        body,
+    });
+    Some(key)
+}
+
 /// Parse one Claude Code transcript (and its subagents) from `since` (epoch seconds) on.
 pub fn parse(path: &str, since: f64) -> Stats {
     let mut s = Stats::default();
     let mut id2tool: IndexMap<String, (String, Value)> = IndexMap::new();
     let mut loads: Vec<Load> = Vec::new();
     let mut last_skill: Option<String> = None;
+    // Skill call id -> (tool key, skill name, args). The isMeta message that carries the body
+    // names its call in sourceToolUseID; last_skill is the fallback for transcripts without it.
+    let mut skill_calls: IndexMap<String, (String, String, Option<String>)> = IndexMap::new();
     let dirs = ctx_dirs();
     let empty = Value::Object(Default::default());
     if let Ok(text) = util::read_lossy(std::path::Path::new(path)) {
@@ -239,6 +297,14 @@ pub fn parse(path: &str, since: f64) -> Stats {
                         let key = tool_key(&n, &inp);
                         if n == "Skill" {
                             last_skill = Some(key.clone());
+                            skill_calls.insert(
+                                py::value_key(get(b, "id")),
+                                (
+                                    key.clone(),
+                                    get(&inp, "skill").map(py::py_str).unwrap_or_default(),
+                                    get(&inp, "args").and_then(Value::as_str).map(String::from),
+                                ),
+                            );
                             if let Some((_, rest)) = key.split_once(": ") {
                                 s.plugins_used
                                     .insert(rest.split(':').next().unwrap_or("").to_string());
@@ -262,7 +328,8 @@ pub fn parse(path: &str, since: f64) -> Stats {
                             s.first = Some(c.clone());
                         }
                         if truthy_opt(get(&r, "isMeta"))
-                            && let Some(skill) = last_skill.take()
+                            && let Some(skill) =
+                                skill_body(&r, &mut last_skill, &mut skill_calls, c, tt, &mut s)
                         {
                             loads.push((s.usage.len(), true, skill, est(c.chars().count())));
                         }
@@ -293,15 +360,14 @@ pub fn parse(path: &str, since: f64) -> Stats {
                             }
                         } else if bt == Some("text")
                             && truthy_opt(get(&r, "isMeta"))
-                            && last_skill.is_some()
+                            && (last_skill.is_some() || skill_call_of(&r, &skill_calls).is_some())
                         {
-                            let text = get(b, "text").map_or(0, py::py_len);
-                            loads.push((
-                                s.usage.len(),
-                                true,
-                                last_skill.take().unwrap_or_default(),
-                                est(text),
-                            ));
+                            let text = get(b, "text").and_then(Value::as_str).unwrap_or("");
+                            let len = get(b, "text").map_or(0, py::py_len);
+                            let skill =
+                                skill_body(&r, &mut last_skill, &mut skill_calls, text, tt, &mut s)
+                                    .unwrap_or_default();
+                            loads.push((s.usage.len(), true, skill, est(len)));
                         } else if bt == Some("text")
                             && s.first.is_none()
                             && let Some(Value::String(text)) = get(b, "text")
@@ -773,5 +839,76 @@ mod tests {
         assert_eq!(unpriced, 1);
         // a later window drops everything
         assert!(parse(path.to_str().unwrap(), 4e9).usage.is_empty());
+    }
+
+    fn parse_lines(lines: &[Value]) -> Stats {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, body).unwrap();
+        parse(path.to_str().unwrap(), 0.0)
+    }
+
+    fn skill_use(id: &str, skill: &str) -> Value {
+        json!({"type": "tool_use", "id": id, "name": "Skill", "input": {"skill": skill}})
+    }
+
+    fn skill_text(ts: &str, source: Option<&str>, text: &str) -> Value {
+        let mut r = json!({"type": "user", "timestamp": ts, "isMeta": true,
+            "message": {"content": [{"type": "text", "text": text}]}});
+        if let Some(id) = source {
+            r["sourceToolUseID"] = json!(id);
+        }
+        r
+    }
+
+    #[test]
+    fn skill_bodies_match_their_call_by_source_tool_use_id() {
+        // Two Skill calls in one response. The bodies arrive in the opposite order.
+        let s = parse_lines(&[
+            json!({"type": "assistant", "timestamp": "2026-01-01T10:00:00Z", "message": {"id": "m1", "model": "x",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+                "content": [skill_use("a", "pdf"), skill_use("b", "dataviz")]}}),
+            skill_text(
+                "2026-01-01T10:00:01Z",
+                Some("b"),
+                "Base directory for this skill: /tmp/x/dataviz\n\n# Dataviz\n\nCharts.",
+            ),
+            skill_text(
+                "2026-01-01T10:00:02Z",
+                Some("a"),
+                "Base directory for this skill: /tmp/x/pdf\n\n# PDF\n\nPages.",
+            ),
+        ]);
+        let got: Vec<(&str, &str)> = s
+            .skill_loads
+            .iter()
+            .map(|l| (l.name.as_str(), l.body.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("dataviz", "# Dataviz\n\nCharts."),
+                ("pdf", "# PDF\n\nPages.")
+            ]
+        );
+        assert_eq!(s.skill_loads[0].hash, skills::hash("# Dataviz\n\nCharts."));
+        assert_eq!(s.skill_loads[0].call, 1);
+        // Both bodies are counted as context, each under its own skill.
+        assert!(s.ctx.get("Skill: pdf") > 0);
+        assert!(s.ctx.get("Skill: dataviz") > 0);
+    }
+
+    #[test]
+    fn skill_bodies_without_source_id_fall_back_to_the_last_call() {
+        let s = parse_lines(&[
+            json!({"type": "assistant", "timestamp": "2026-01-01T10:00:00Z", "message": {"id": "m1", "model": "x",
+                "usage": {"input_tokens": 1, "output_tokens": 1}, "content": [skill_use("a", "pdf")]}}),
+            skill_text("2026-01-01T10:00:01Z", None, "# PDF\n\nPages."),
+            // A second isMeta message with no pending call is not a skill load.
+            skill_text("2026-01-01T10:00:02Z", None, "something else"),
+        ]);
+        assert_eq!(s.skill_loads.len(), 1);
+        assert_eq!(s.skill_loads[0].name, "pdf");
     }
 }

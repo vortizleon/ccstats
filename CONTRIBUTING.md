@@ -42,4 +42,5 @@ The Rust binary matches the Python output byte for byte, except:
 - Errors that make Python print a traceback (invalid JSON on stdin, `CCSTATS_REPEAT_LIMIT` set to 0 or to a non-number) print one `ccstats: ...` line instead. The exit status is the same.
 - Error text that comes from the operating system or a JSON/TOML parser (for example, a broken `settings.json` or `config.toml` during `init`) is worded differently.
 - Malformed records that would crash the Python script (for example, a transcript line that is a JSON array, or a field of an unexpected type) are skipped or treated as empty.
+- A skill body is filed under the Skill call its `sourceToolUseID` names. Python files it under the most recent Skill call, which differs only when one response calls more than one skill. See [docs/skill-versions.md](docs/skill-versions.md).
 - When `ccstats-prices.toml` or `pi-footer.ts` is missing next to the binary, the built-in copy is used. Python treated a missing price file as "no prices".
