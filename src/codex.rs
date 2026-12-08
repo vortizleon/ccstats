@@ -33,7 +33,7 @@ fn context_tag(tag: &str) -> Option<&'static str> {
     Some(match tag {
         "environment_context" => "(environment context)",
         "permissions" => "(permissions)",
-        "skills_instructions" => "(skill listing)",
+        "skills_instructions" => "(skill list: names + descriptions)",
         "tools" => "(tool instructions)",
         "user_instructions" => "(user instructions)",
         _ => return None,

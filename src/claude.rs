@@ -433,7 +433,12 @@ pub fn parse(path: &str, since: f64) -> Stats {
                             loads.push((i, true, tilde(&path), len_of(a, "content")));
                         }
                         Some("skill_listing") => {
-                            loads.push((i, true, "(skill listing)".into(), len_of(a, "content")));
+                            loads.push((
+                                i,
+                                true,
+                                "(skill list: names + descriptions)".into(),
+                                len_of(a, "content"),
+                            ));
                             let names = get_truthy(a, "names").and_then(Value::as_array);
                             for nm in names.into_iter().flatten().filter_map(Value::as_str) {
                                 if let Some((plugin, _)) = nm.split_once(':') {
@@ -768,8 +773,23 @@ fn detail(s: &Stats, a: &ReportArgs) {
     detail_tables(s, a);
 }
 
+/// How many model calls a load rode along for, on average: RE-READ = LOADED × this.
+fn times(carry: i64, loaded: i64) -> String {
+    if loaded > 0 {
+        format!("×{}", py::commas(carry / loaded))
+    } else {
+        "-".into()
+    }
+}
+
 pub fn detail_tables(s: &Stats, a: &ReportArgs) {
-    out(&format!("{}Context loaded{}", bold(), reset()));
+    out(&format!(
+        "{}Context loaded{}  {}loaded once, then re-read on every model call after it{}",
+        bold(),
+        reset(),
+        dim(),
+        reset()
+    ));
     let top_ctx = s.ctx_carry.most_common(a.rows);
     let peak = top_ctx
         .iter()
@@ -783,12 +803,17 @@ pub fn detail_tables(s: &Stats, a: &ReportArgs) {
             vec![
                 clip_left(k, 60),
                 h(s.ctx.get(k) as f64),
+                times(*v, s.ctx.get(k)),
                 h(*v as f64),
                 bar(*v as f64 / peak as f64, 12, Some(magenta())),
             ]
         })
         .collect();
-    table(&["SOURCE", "LOADED~", "RE-READ~", ""], &rows, "lrrl");
+    table(
+        &["SOURCE", "LOADED~", "× CALLS", "RE-READ~", ""],
+        &rows,
+        "lrrrl",
+    );
 
     out(&format!("\n{}Tools{}", bold(), reset()));
     let top_t = s.tools.most_common(a.rows);

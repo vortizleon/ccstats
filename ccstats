@@ -196,7 +196,7 @@ def parse(path, since=0.0, fast=False):
                 elif at == "nested_memory":
                     loads.append((i, "ctx", (a.get("path") or "?").replace(HOME, "~"), est(len(a.get("content") or ""))))
                 elif at == "skill_listing":
-                    loads.append((i, "ctx", "(skill listing)", est(len(a.get("content") or ""))))
+                    loads.append((i, "ctx", "(skill list: names + descriptions)", est(len(a.get("content") or ""))))
                     for nm in a.get("names") or []:
                         if ":" in nm:
                             S["plugins_avail"].add(nm.split(":")[0])
@@ -624,14 +624,19 @@ def detail(S, a):
 
     detail_tables(S, a)
 
+def times(carry, loaded):
+    """How many model calls a load rode along for, on average: RE-READ = LOADED x this."""
+    return f"×{carry // loaded:,}" if loaded else "-"
+
 
 def detail_tables(S, a):
-    print(f"{BOLD}Context loaded{RESET}")
+    print(f"{BOLD}Context loaded{RESET}  {DIM}loaded once, then re-read on every model call after it{RESET}")
     top_ctx = S["ctx_carry"].most_common(a.rows)
     peak = max((v for _, v in top_ctx), default=0) or 1
-    table(["SOURCE", "LOADED~", "RE-READ~", ""],
-          [[clip_left(k, 60), h(S["ctx"][k]), h(v), bar(v / peak, 12, MAGENTA)] for k, v in top_ctx],
-          "lrrl")
+    table(["SOURCE", "LOADED~", "× CALLS", "RE-READ~", ""],
+          [[clip_left(k, 60), h(S["ctx"][k]), times(v, S["ctx"][k]), h(v), bar(v / peak, 12, MAGENTA)]
+           for k, v in top_ctx],
+          "lrrrl")
 
     print(f"\n{BOLD}Tools{RESET}")
     top_t = S["tools"].most_common(a.rows)
@@ -765,7 +770,7 @@ CODEX_TOOL_RESULTS = {"function_call_output", "custom_tool_call_output"}
 CODEX_CONTEXT_TAGS = {
     "environment_context": "(environment context)",
     "permissions": "(permissions)",
-    "skills_instructions": "(skill listing)",
+    "skills_instructions": "(skill list: names + descriptions)",
     "tools": "(tool instructions)",
     "user_instructions": "(user instructions)",
 }
