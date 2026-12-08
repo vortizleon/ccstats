@@ -9,6 +9,12 @@ use crate::util::{self, bold, dim, green, h, out, reset};
 use serde_json::{Value, json};
 use std::io::Read;
 
+/// The footer's first row is for what changes your next action. These thresholds keep a field
+/// hidden until it matters, so a normal session's row stays short. See docs/footers.md.
+const RESET_TIME_FROM: i64 = 80; // show when the five-hour limit resets, from this %
+const SEVEN_DAY_FROM: i64 = 50; // show the weekly limit from this %
+const MISS_SHOWN_FOR: i64 = 300; // seconds a cache miss stays on the row
+
 const DEFAULT_IGNORE: &str = "grep rg ls cat head tail sed awk find wc jq kc() git kubectl twg gh";
 
 fn read_stdin() -> Result<String, String> {
@@ -95,7 +101,13 @@ fn next_prompt_estimate(d: &Value, ttl: &str) -> Result<Option<(f64, f64)>, Stri
     let Some(last) = calls.last() else {
         return Ok(None);
     };
-    let tokens = last.inp + last.cw + last.cr + last.out;
+    // Claude Code reports what a cold cache would re-write; it knows its own context better
+    // than the last call's usage does. Without it, estimate from the last call.
+    let tokens = get_truthy(d, "prompt_cache")
+        .and_then(|c| get(c, "recache_tokens_if_cold"))
+        .and_then(py::num)
+        .filter(|t| *t > 0.0)
+        .unwrap_or(last.inp + last.cw + last.cr + last.out);
     let Some(price) = prices::price_for(&last.model) else {
         return Ok(None);
     };
@@ -121,12 +133,37 @@ pub fn claude_footer_header(d: &Value) -> Result<String, String> {
     let context = get_truthy(d, "context_window")
         .and_then(|c| get_truthy(c, "used_percentage"))
         .map_or(Ok(0), py_int)?;
-    let mut fields = vec![format!("[{model_name}] context {context}%")];
+    // Settings you change and then forget: effort, and fast mode when it is on.
+    let mut tags = String::new();
+    if let Some(e) = get_truthy(d, "effort").and_then(|e| get_truthy(e, "level")) {
+        tags.push_str(&format!(" · {}", py::py_str(e)));
+    }
+    if get(d, "fast_mode").is_some_and(py::truthy) {
+        tags.push_str(" · fast");
+    }
+    let mut fields = vec![format!("[{model_name}{tags}] context {context}%")];
 
     let rate_limits = get_truthy(d, "rate_limits").unwrap_or(&empty);
-    let five_hour = get_truthy(rate_limits, "five_hour").and_then(|f| get(f, "used_percentage"));
-    if let Some(v) = five_hour.filter(|v| !v.is_null()) {
-        fields.push(format!("5h limit {}%", py_int(v)?));
+    let five = get_truthy(rate_limits, "five_hour");
+    if let Some(v) = five
+        .and_then(|f| get(f, "used_percentage"))
+        .filter(|v| !v.is_null())
+    {
+        let pct = py_int(v)?;
+        let mut f = format!("5h limit {pct}%");
+        if pct >= RESET_TIME_FROM
+            && let Some(at) = five.and_then(|f| get(f, "resets_at")).and_then(py::num)
+        {
+            f.push_str(&format!(", resets {}", clock(at)));
+        }
+        fields.push(f);
+    }
+    let week = get_truthy(rate_limits, "seven_day").and_then(|f| get(f, "used_percentage"));
+    if let Some(v) = week.filter(|v| !v.is_null()) {
+        let pct = py_int(v)?;
+        if pct >= SEVEN_DAY_FROM {
+            fields.push(format!("7d limit {pct}%"));
+        }
     }
 
     let cache = get_truthy(d, "prompt_cache").unwrap_or(&empty);
@@ -149,7 +186,42 @@ pub fn claude_footer_header(d: &Value) -> Result<String, String> {
             }
         }
     }
+    if let Some(miss) = recent_miss(cache) {
+        fields.push(miss);
+    }
     Ok(fields.join(" | "))
+}
+
+/// Local time of day for an epoch second, e.g. 14:05.
+fn clock(at: f64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(at as i64, 0)
+        .single()
+        .map_or_else(|| "?".into(), |t| t.format("%H:%M").to_string())
+}
+
+/// A cache miss in the last few minutes, with its cause: the reason the last prompt cost more
+/// than it should have. Older misses belong to the report, not the footer.
+fn recent_miss(cache: &Value) -> Option<String> {
+    let at = get(cache, "last_miss_at").and_then(py::num)?;
+    // last_miss_at may be in seconds or milliseconds.
+    let at = if at > 1e11 { at / 1000.0 } else { at };
+    if util::now() - at > MISS_SHOWN_FOR as f64 {
+        return None;
+    }
+    let cause = get_truthy(cache, "last_miss_cause").map_or_else(
+        || "unknown cause".into(),
+        |c| py::py_str(c).replace('_', " "),
+    );
+    let mut f = format!("cache miss: {cause}");
+    if let Some(t) = get(cache, "miss_recache_tokens")
+        .and_then(py::num)
+        .filter(|t| *t > 0.0)
+    {
+        f.push_str(&format!(" ({} re-cached)", h(t)));
+    }
+    Some(f)
 }
 
 fn rows_cost(calls: &[Call]) -> f64 {
@@ -304,6 +376,51 @@ mod tests {
         assert_eq!(
             claude_footer_header(&json!({})).unwrap(),
             "[Claude Code] context 0%"
+        );
+    }
+
+    #[test]
+    fn header_settings_and_limits_appear_when_they_matter() {
+        let calm = json!({"model": {"display_name": "Opus"}, "effort": {"level": "high"},
+            "rate_limits": {"five_hour": {"used_percentage": 40, "resets_at": 0},
+                            "seven_day": {"used_percentage": 49}}});
+        assert_eq!(
+            claude_footer_header(&calm).unwrap(),
+            "[Opus · high] context 0% | 5h limit 40%"
+        );
+        let tight = json!({"model": {"display_name": "Opus"}, "fast_mode": true,
+            "rate_limits": {"five_hour": {"used_percentage": 85, "resets_at": 1_800_000_000},
+                            "seven_day": {"used_percentage": 50}}});
+        let line = claude_footer_header(&tight).unwrap();
+        assert!(
+            line.starts_with("[Opus · fast] context 0% | 5h limit 85%, resets "),
+            "{line}"
+        );
+        assert!(line.ends_with(" | 7d limit 50%"), "{line}");
+    }
+
+    #[test]
+    fn header_shows_a_recent_cache_miss_only() {
+        let now = util::now() as i64;
+        let miss = |at: i64| {
+            json!({"prompt_cache": {"last_miss_at": at, "last_miss_cause": "model_switch",
+            "miss_recache_tokens": 120_000}})
+        };
+        assert!(
+            claude_footer_header(&miss(now - 30))
+                .unwrap()
+                .ends_with(" | cache miss: model switch (120.0k re-cached)")
+        );
+        // milliseconds work too
+        assert!(
+            claude_footer_header(&miss((now - 30) * 1000))
+                .unwrap()
+                .contains("cache miss")
+        );
+        assert!(
+            !claude_footer_header(&miss(now - 900))
+                .unwrap()
+                .contains("cache miss")
         );
     }
 
