@@ -2,7 +2,7 @@
 //! and the repeat-command guard (--guard). All read a JSON payload on stdin.
 
 use crate::claude::sig;
-use crate::plan::{self, Plan, Window};
+use crate::plan::{self, Plan, RESET_TIME_FROM, SEVEN_DAY_FROM, Window};
 use crate::prices;
 use crate::py::{self, get, get_truthy};
 use crate::state::{self, Call};
@@ -10,10 +10,6 @@ use crate::util::{self, bold, dim, green, h, out, reset};
 use serde_json::{Value, json};
 use std::io::Read;
 
-/// The footer's first row is for what changes your next action. These thresholds keep a field
-/// hidden until it matters, so a normal session's row stays short. See docs/footers.md.
-const RESET_TIME_FROM: i64 = 80; // show when the five-hour limit resets, from this %
-const SEVEN_DAY_FROM: i64 = 50; // show the weekly limit from this %
 const MISS_SHOWN_FOR: i64 = 300; // seconds a cache miss stays on the row
 
 const DEFAULT_IGNORE: &str = "grep rg ls cat head tail sed awk find wc jq kc() git kubectl twg gh";
@@ -228,12 +224,7 @@ pub fn claude_footer_header_with(d: &Value, live: &Live) -> Result<String, Strin
 /// Time from now until an epoch second, e.g. 40m or 1h20m. A duration needs no time zone,
 /// where a clock time ("resets 12:00") leaves you guessing whose 12:00 it is.
 fn until(at: f64) -> String {
-    let mins = ((at - util::now()) / 60.0).floor().max(0.0) as i64;
-    match mins {
-        0 => "<1m".into(),
-        1..60 => format!("{mins}m"),
-        _ => format!("{}h{:02}m", mins / 60, mins % 60),
-    }
+    plan::duration(at - util::now())
 }
 
 /// A cache miss in the last few minutes, with its cause: the reason the last prompt cost more

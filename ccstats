@@ -1214,9 +1214,55 @@ def codex_statusline(a):
     print(" · ".join(parts))
 
 
+def codex_quotas(state):
+    bucket = next((b for b in (state.get("account") or {}).get("rate_limits", [])
+                   if b.get("limit_id") == "codex"), {})
+    primary, secondary = (bucket.get(key) or {} for key in ("primary_limit", "secondary_limit"))
+    return [
+        next((w for w in (primary, secondary) if w.get("window_minutes") == minutes
+              and w.get("used_percent") is not None),
+             slot if slot.get("window_minutes") is None and slot.get("used_percent") is not None else {})
+        for slot, minutes in ((primary, 300), (secondary, 10080))
+    ]
+
+
+def codex_quota_header(quotas, tracked, now):
+    def duration(at):
+        mins = max(0, int((at - now) // 60))
+        return f"{mins // 60}h{mins % 60:02}m" if mins >= 60 else (f"{mins}m" if mins else "<1m")
+
+    fields = []
+    for label, window, show_from, reset_from in zip(("5h", "7d"), quotas, (0, 50), (80, 50)):
+        if not window:
+            continue
+        pct = max(0, window["used_percent"])
+        at = window.get("resets_at")
+        if pct < show_from or (at is not None and at <= now):
+            continue
+        field = f"{label} limit {int(pct)}%"
+        if label == "5h" and tracked is not None and at is not None:
+            reset, t0, p0 = tracked.get("window", (at, now, pct))
+            if abs(reset - at) >= 1 or pct < p0:
+                reset, t0, p0 = at, now, pct
+            tracked["window"] = (reset, t0, p0)
+            share = pct - p0
+            if share >= 1:
+                field += f" (this session ~{share:.0f}%)"
+            elapsed = now - t0
+            if elapsed >= 600 and 0 < share and pct < 100:
+                full = now + (100 - pct) / (share / elapsed)
+                if full < reset:
+                    field += f", full in ~{duration(full)} at this pace"
+        if at is not None and pct >= reset_from:
+            field += f", resets in {duration(at)}"
+        fields.append(field)
+    return fields
+
+
 def codex_footer(state, activity=None):
     thread = state.get("thread") or {}
-    stats = (activity.read(thread.get("id")) if activity else None) or {}
+    thread_id = thread.get("id")
+    stats = (activity.read(thread_id) if activity else None) or {}
     model = thread.get("model") or {}
     model_name = model.get("display_name") or model.get("id") or stats.get("model") or "Codex"
     usage = thread.get("usage") or {}
@@ -1235,29 +1281,67 @@ def codex_footer(state, activity=None):
     cache_read = total.get("cache_read_input_tokens", recorded.get("cache read", 0))
     new_input = total.get("other_input_tokens", max(0, input_tokens - cache_write - cache_read))
     output = total.get("output_tokens", recorded.get("output", 0))
-    cost = (usage.get("cost") or {}).get("total_cost_usd")
+    reported_cost = usage.get("cost") or {}
+    cost = reported_cost.get("total_cost_usd")
+    credits = reported_cost.get("total_credits")
+    quotas = codex_quotas(state)
+    tracked = activity.quota_windows.setdefault(thread_id, {}) if activity and thread_id else None
+    override = os.environ.get("CCSTATS_PLAN", "").strip().lower()
+    subscription = (
+        override in ("subscription", "sub", "pro", "max")
+        or (override != "api" and model.get("provider") in (None, "openai")
+            and (any(quotas) or credits is not None or (tracked and tracked.get("subscription"))))
+    )
+    tags = [model_name]
+    if effort := model.get("reasoning_level"):
+        tags.append(effort)
+    if (tier := model.get("service_tier")) and tier not in ("normal", "default", "standard"):
+        tags.append("fast" if tier == "priority" else tier)
+    header = [f"[{' · '.join(tags)}] context {context_percent}"]
+    if subscription:
+        if tracked is not None:
+            tracked["subscription"] = True
+        header.extend(codex_quota_header(quotas, tracked, time.time()))
+
     calls = stats.get("calls", 0)
-    if cost is None and not (used or input_tokens or output or calls):
-        cost = 0
+    tools = stats.get("tools", Counter())
+    agents = stats.get("subagents", 0)
+    agent_tokens = h(stats.get("subagent_tokens", 0))
+    fields = [h(used), f"{calls} model calls"]
+    if not subscription:
+        fields.extend([f"new input {h(new_input)}", f"cache write {h(cache_write)}",
+                       f"cache read {h(cache_read)}", f"output {h(output)}"])
+    fields.append(f"{sum(tools.values())} tool calls")
+    if subscription:
+        if tools:
+            fields.append("top tools: " + ", ".join(f"{name} {count}×" for name, count in tools.most_common(3)))
+        if agents:
+            noun = "agent" if agents == 1 else "agents"
+            fields.append(f"{agents} {noun} ({agent_tokens} tokens)")
+        if credits is not None:
+            fields.append(f"{credits:.2f} credits")
+    else:
+        fields.append(f"{agents} agents ({agent_tokens})")
 
     sep = " · "
-    fields = [
-        h(used),
-        f"{calls} model calls",
-        f"new input {h(new_input)}",
-        f"cache write {h(cache_write)}",
-        f"cache read {h(cache_read)}",
-        f"output {h(output)}",
-        f"{sum(stats.get('tools', {}).values())} tool calls",
-        f"{stats.get('subagents', 0)} agents ({h(stats.get('subagent_tokens', 0))})",
-    ]
+    cost_label = f"~{money(cost)}" if cost is not None else None
+    if subscription:
+        if cost_label is not None:
+            cost_label += " estimated"
+    elif cost is None:
+        if used or input_tokens or output or calls:
+            cost_label = "cost unavailable"
+        else:
+            cost = 0
+            cost_label = money(cost)
     children = [
-        f"[{model_name}] context {context_percent}\n",
+        " | ".join(header) + "\n",
         {"type": "bold", "children": ["context"]},
-        f" {sep.join(fields)}{sep}",
-        {"type": "text", "props": {"color": "green"} if cost is not None else {},
-         "children": [money(cost)]},
+        f" {sep.join(fields)}" + (sep if cost_label is not None else ""),
     ]
+    if cost_label is not None:
+        children.append({"type": "text", "props": {"color": "green"} if cost is not None and not subscription else {},
+                         "children": [cost_label]})
 
     approval = thread.get("approval") or {}
     permissions = thread.get("permissions") or {}
@@ -1279,6 +1363,7 @@ class CodexFooterActivity:
 
     def __init__(self, executor):
         self.executor = executor
+        self.quota_windows = {}
         self.pending = None
         self.requested = None
         self.updated = 0

@@ -35,7 +35,7 @@ impl Plan {
         }
     }
 
-    fn parse(s: &str) -> Option<Plan> {
+    pub fn parse(s: &str) -> Option<Plan> {
         match s.trim().to_ascii_lowercase().as_str() {
             "subscription" | "sub" | "pro" | "max" => Some(Plan::Subscription),
             "api" => Some(Plan::Api),
@@ -147,6 +147,19 @@ pub struct Window {
 
 /// Seconds of history needed before a pace is projected; earlier ones are mostly noise.
 pub const PACE_AFTER: f64 = 600.0;
+
+pub const RESET_TIME_FROM: i64 = 80;
+pub const SEVEN_DAY_FROM: i64 = 50;
+
+/// A reset or projection expressed in the same format in both footers.
+pub fn duration(seconds: f64) -> String {
+    let mins = (seconds / 60.0).floor().max(0.0) as i64;
+    match mins {
+        0 => "<1m".into(),
+        1..60 => format!("{mins}m"),
+        _ => format!("{}h{:02}m", mins / 60, mins % 60),
+    }
+}
 
 /// The window to keep: the previous one, unless the limit has reset since (a new resets_at).
 pub fn window(prev: Option<Window>, resets_at: f64, pct: f64, now: f64) -> Window {

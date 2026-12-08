@@ -3,6 +3,7 @@
 
 use crate::claude::{Stats, detail_tables, sig};
 use crate::cli::ReportArgs;
+use crate::plan::{self, Plan, RESET_TIME_FROM, SEVEN_DAY_FROM, Window};
 use crate::prices;
 use crate::py::{self, get, get_truthy, truthy};
 use crate::util::{
@@ -1053,9 +1054,88 @@ fn need_num(v: &Value) -> Result<f64, McpError> {
     py::num(v).ok_or(McpError::Invalid)
 }
 
+#[derive(Clone, Copy)]
+struct Quota {
+    percent: f64,
+    resets_at: Option<f64>,
+}
+
+fn codex_quotas(state: &Map<String, Value>) -> [Option<Quota>; 2] {
+    let Some(bucket) = state
+        .get("account")
+        .and_then(|a| a.get("rate_limits"))
+        .and_then(Value::as_array)
+        .and_then(|buckets| {
+            buckets
+                .iter()
+                .find(|b| b.get("limit_id").and_then(Value::as_str) == Some("codex"))
+        })
+    else {
+        return [None, None];
+    };
+    [("primary_limit", 300), ("secondary_limit", 10080)].map(|(slot, minutes)| {
+        let matches = |key: &str, allow_missing_duration: bool| {
+            let window = bucket.get(key)?;
+            let duration = window.get("window_minutes").filter(|v| !v.is_null());
+            if !duration.map_or(allow_missing_duration, |v| v.as_i64() == Some(minutes)) {
+                return None;
+            }
+            Some(Quota {
+                percent: window.get("used_percent")?.as_f64()?.max(0.0),
+                resets_at: window.get("resets_at").and_then(Value::as_f64),
+            })
+        };
+        matches("primary_limit", false)
+            .or_else(|| matches("secondary_limit", false))
+            .or_else(|| matches(slot, true))
+    })
+}
+
+fn quota_header(
+    quotas: [Option<Quota>; 2],
+    tracked: Option<&mut Option<Window>>,
+    now: f64,
+) -> Vec<String> {
+    let [five_hour, week] = quotas.map(|q| q.filter(|q| q.resets_at.is_none_or(|at| at > now)));
+    let mut fields = Vec::new();
+    if let Some(quota) = five_hour {
+        let pct = quota.percent;
+        let mut field = format!("5h limit {}%", pct as i64);
+        if let (Some(tracked), Some(at)) = (tracked, quota.resets_at) {
+            let previous = tracked.filter(|w| pct >= w.p0);
+            let window = plan::window(previous, at, pct, now);
+            *tracked = Some(window);
+            let share = plan::session_share(&window, pct);
+            if share >= 1.0 {
+                field.push_str(&format!(" (this session ~{share:.0}%)"));
+            }
+            if let Some(full) = plan::full_at(&window, pct, now) {
+                field.push_str(&format!(
+                    ", full in ~{} at this pace",
+                    plan::duration(full - now)
+                ));
+            }
+        }
+        if pct >= RESET_TIME_FROM as f64
+            && let Some(at) = quota.resets_at
+        {
+            field.push_str(&format!(", resets in {}", plan::duration(at - now)));
+        }
+        fields.push(field);
+    }
+    if let Some(quota) = week.filter(|q| q.percent >= SEVEN_DAY_FROM as f64) {
+        let mut field = format!("7d limit {}%", quota.percent as i64);
+        if let Some(at) = quota.resets_at {
+            field.push_str(&format!(", resets in {}", plan::duration(at - now)));
+        }
+        fields.push(field);
+    }
+    fields
+}
+
 pub fn codex_footer(
     state: &Value,
-    activity: Option<&mut FooterActivity>,
+    mut activity: Option<&mut FooterActivity>,
 ) -> Result<Value, McpError> {
     let empty = Map::new();
     let state = dict(Some(state), &empty)?;
@@ -1064,10 +1144,7 @@ pub fn codex_footer(
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    let stats = match activity {
-        Some(a) => a.read(thread_id),
-        None => None,
-    };
+    let stats = activity.as_mut().and_then(|a| a.read(thread_id));
     let model = dict(thread.get("model"), &empty)?;
     let model_name = truthy_str(model.get("display_name"))
         .or_else(|| truthy_str(model.get("id")))
@@ -1125,41 +1202,116 @@ pub fn codex_footer(
         (input_tokens - cache_write - cache_read).max(0.0),
     )?;
     let output = pick("output_tokens", recorded("output"))?;
-    let mut cost = dict(usage.get("cost"), &empty)?
+    let reported_cost = dict(usage.get("cost"), &empty)?;
+    let mut cost = reported_cost
         .get("total_cost_usd")
         .filter(|v| !v.is_null())
         .map(need_num)
         .transpose()?;
+    let credits = reported_cost.get("total_credits").and_then(Value::as_f64);
+    let quotas = codex_quotas(state);
+    let tracked = activity
+        .zip(thread_id)
+        .map(|(a, id)| a.quota_windows.entry(id.to_string()).or_default());
+    let override_plan = std::env::var("CCSTATS_PLAN")
+        .ok()
+        .as_deref()
+        .and_then(Plan::parse);
+    let openai = matches!(
+        model.get("provider").and_then(Value::as_str),
+        None | Some("openai")
+    );
+    let subscription = override_plan.map_or_else(
+        || {
+            openai
+                && (quotas.iter().any(Option::is_some)
+                    || credits.is_some()
+                    || tracked.as_ref().is_some_and(|thread| thread.subscription))
+        },
+        |plan| plan == Plan::Subscription,
+    );
+
+    let mut tags = vec![model_name];
+    if let Some(effort) = truthy_str(model.get("reasoning_level")) {
+        tags.push(effort);
+    }
+    if let Some(tier) = truthy_str(model.get("service_tier"))
+        .filter(|t| !matches!(t.as_str(), "normal" | "default" | "standard"))
+    {
+        tags.push(if tier == "priority" {
+            "fast".into()
+        } else {
+            tier
+        });
+    }
+    let mut header = vec![format!("[{}] context {context_percent}", tags.join(" · "))];
+    if subscription {
+        let window = tracked.map(|thread| {
+            thread.subscription = true;
+            &mut thread.window
+        });
+        header.extend(quota_header(quotas, window, util::now()));
+    }
+
     let calls = stats.as_ref().map_or(0, |s| s.session.calls);
-    if cost.is_none() && used == 0.0 && input_tokens == 0.0 && output == 0.0 && calls == 0 {
+    let tools = stats.as_ref().map(|s| &s.session.tools);
+    let agents = stats.as_ref().map_or(0, |s| s.subagents);
+    let agent_tokens = h(stats.as_ref().map_or(0, |s| s.subagent_tokens) as f64);
+    let mut fields = vec![h(used), format!("{calls} model calls")];
+    if !subscription {
+        fields.extend([
+            format!("new input {}", h(new_input)),
+            format!("cache write {}", h(cache_write)),
+            format!("cache read {}", h(cache_read)),
+            format!("output {}", h(output)),
+        ]);
+    }
+    fields.push(format!("{} tool calls", tools.map_or(0, Counter::total)));
+    if subscription {
+        if let Some(tools) = tools.filter(|tools| !tools.is_empty()) {
+            let top = tools
+                .most_common(3)
+                .into_iter()
+                .map(|(name, count)| format!("{name} {count}×"))
+                .collect::<Vec<_>>();
+            fields.push(format!("top tools: {}", top.join(", ")));
+        }
+        if agents > 0 {
+            let noun = if agents == 1 { "agent" } else { "agents" };
+            fields.push(format!("{agents} {noun} ({agent_tokens} tokens)"));
+        }
+        if let Some(credits) = credits {
+            fields.push(format!("{credits:.2} credits"));
+        }
+    } else {
+        fields.push(format!("{agents} agents ({agent_tokens})"));
+    }
+
+    let mut cost_label = cost.map(|c| format!("~{}", money(Some(c))));
+    if subscription {
+        cost_label = cost_label.map(|label| format!("{label} estimated"));
+    } else if cost.is_none() && used == 0.0 && input_tokens == 0.0 && output == 0.0 && calls == 0 {
         cost = Some(0.0);
+        cost_label = Some(money(cost));
+    } else if cost.is_none() {
+        cost_label = Some("cost unavailable".into());
     }
 
     let sep = " · ";
-    let fields = [
-        h(used),
-        format!("{calls} model calls"),
-        format!("new input {}", h(new_input)),
-        format!("cache write {}", h(cache_write)),
-        format!("cache read {}", h(cache_read)),
-        format!("output {}", h(output)),
-        format!(
-            "{} tool calls",
-            stats.as_ref().map_or(0, |s| s.session.tools.total())
-        ),
-        format!(
-            "{} agents ({})",
-            stats.as_ref().map_or(0, |s| s.subagents),
-            h(stats.as_ref().map_or(0, |s| s.subagent_tokens) as f64)
-        ),
-    ];
     let mut children = vec![
-        json!(format!("[{model_name}] context {context_percent}\n")),
+        json!(format!("{}\n", header.join(" | "))),
         json!({"type": "bold", "children": ["context"]}),
-        json!(format!(" {}{sep}", fields.join(sep))),
-        json!({"type": "text", "props": if cost.is_some() { json!({"color": "green"}) } else { json!({}) },
-               "children": [money(cost)]}),
+        json!(format!(
+            " {}{}",
+            fields.join(sep),
+            if cost_label.is_some() { sep } else { "" }
+        )),
     ];
+    if let Some(label) = cost_label {
+        children.push(json!({"type": "text",
+            "props": if cost.is_some() && !subscription { json!({"color": "green"}) } else { json!({}) },
+            "children": [label]}));
+    }
 
     let approval = dict(thread.get("approval"), &empty)?;
     let permissions = dict(thread.get("permissions"), &empty)?;
@@ -1180,10 +1332,17 @@ pub fn codex_footer(
 /// Reads local rollouts off the MCP request path so footer polling stays responsive.
 #[derive(Default)]
 pub struct FooterActivity {
+    quota_windows: HashMap<String, ThreadQuota>,
     pending: Option<mpsc::Receiver<Option<Activity>>>,
     requested: Option<String>,
     updated: Option<Instant>,
     latest: (Option<String>, Option<Activity>),
+}
+
+#[derive(Default)]
+struct ThreadQuota {
+    subscription: bool,
+    window: Option<Window>,
 }
 
 impl FooterActivity {
@@ -1445,13 +1604,56 @@ mod tests {
         let footer = codex_footer(&state, None).unwrap();
         assert_eq!(
             py::dumps(&footer, false),
-            r#"{"type": "text", "children": ["[gpt-x] context 25%\n", {"type": "bold", "children": ["context"]}, " 50.0k · 0 model calls · new input 20.0k · cache write 0 · cache read 100.0k · output 3.0k · 0 tool calls · 0 agents (0) · ", {"type": "text", "props": {"color": "green"}, "children": ["$1.23"]}, "\n▸▸ Workspace (/permissions)"]}"#
+            r#"{"type": "text", "children": ["[gpt-x] context 25%\n", {"type": "bold", "children": ["context"]}, " 50.0k · 0 model calls · new input 20.0k · cache write 0 · cache read 100.0k · output 3.0k · 0 tool calls · 0 agents (0) · ", {"type": "text", "props": {"color": "green"}, "children": ["~$1.23"]}, "\n▸▸ Workspace (/permissions)"]}"#
         );
         let empty = codex_footer(&json!({}), None).unwrap();
         assert!(py::dumps(&empty, false).contains("[Codex] context 0%"));
         assert_eq!(
             codex_footer(&json!({"thread": "x"}), None),
             Err(McpError::Invalid)
+        );
+    }
+
+    #[test]
+    fn quota_uses_window_length_and_ignores_other_buckets() {
+        let state = json!({"account": {"rate_limits": [
+            {"limit_id": "other", "primary_limit": {"used_percent": 99, "window_minutes": 300}},
+            {"limit_id": "codex", "primary_limit": {"used_percent": 58, "window_minutes": 10080},
+             "secondary_limit": {"used_percent": 86, "window_minutes": 300, "resets_at": 5830}}
+        ]}});
+        let quotas = codex_quotas(state.as_object().unwrap());
+        assert_eq!(
+            quota_header(quotas, None, 1000.0),
+            ["5h limit 86%, resets in 1h20m", "7d limit 58%"]
+        );
+        assert_eq!(quota_header(quotas, None, 5830.0), ["7d limit 58%"]);
+    }
+
+    #[test]
+    fn quota_share_and_pace_restart_at_the_next_window() {
+        let mut baseline = None;
+        let mut sample = |percent, reset, now| {
+            quota_header(
+                [
+                    Some(Quota {
+                        percent,
+                        resets_at: Some(reset),
+                    }),
+                    None,
+                ],
+                Some(&mut baseline),
+                now,
+            )
+        };
+        assert_eq!(sample(20.0, 6000.0, 1000.0), ["5h limit 20%"]);
+        assert_eq!(
+            sample(42.0, 6000.0, 1600.0),
+            ["5h limit 42% (this session ~22%), full in ~26m at this pace",]
+        );
+        assert_eq!(sample(5.0, 24000.0, 6100.0), ["5h limit 5%"]);
+        assert_eq!(
+            sample(6.0, 24000.0, 6200.0),
+            ["5h limit 6% (this session ~1%)"]
         );
     }
 }
