@@ -102,6 +102,34 @@ ccstats --source pi             # pi, last 24 hours
 
 Columns marked `~` are estimates (characters / 4). Set `NO_COLOR=1` to turn colours off.
 
+## Skill versions: did the new version help?
+
+A skill changes separately from the agent: you edit a `SKILL.md`, a plugin updates, a bundled skill changes with a Claude Code release. `ccstats skills` gives each skill load a version (a hash of the text the model actually received) and shows how the turns each version ran in went:
+
+```
+$ ccstats skills dataviz
+ccstats skills  last 30 d · 1 skill · 2 versions · 2 loads · costs are estimates
+
+SKILL    VERSION         LOADS  FIRST       LAST        BODY~  TURN $  CALLS  TOOLS  ERRORS  INTERRUPTED  RE-READ~
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+dataviz  086c90588e38  1 small  2026-12-03  2026-12-03   1.8k   $3.14     41     45       0          0/1    176.6k
+         b1eb76e38cb4  1 small  2026-12-03  2026-12-03   1.9k   $2.67     32     34       0          0/1     60.9k
+```
+
+A turn runs from the skill load to your next prompt. `--diff` shows what changed between the last two versions, here a rule added to a bundled skill between two Claude Code releases:
+
+```
+$ ccstats skills dataviz --diff
+--- 086c90588e38
++++ b1eb76e38cb4
+@@ -78,6 +78,9 @@
++- **Plot the data you have.** Summary numbers (mean, SD, n, r, a few known points)
++  support a summary form; if you simulate points, bins or gaps to fit them, the
++  figure itself says "simulated" - a note in chat or a comment does not travel with it.
+```
+
+Bodies are kept in `~/.claude/cache/ccstats/skills/<hash>.md`, so you can still diff versions after Claude Code deletes old transcripts. Versions run on different tasks, so read a difference as a lead, not a result; versions with fewer than 5 loads are marked `small`. Why the version is a hash of the body and not Claude Code's own skill digest: [docs/skill-versions.md](docs/skill-versions.md).
+
 ## Install
 
 macOS and Linux. The installer builds from source (it needs Rust 1.88+, a C linker, git and curl; see [Prerequisites](#prerequisites)) and puts `ccstats` in `~/.local/bin`:

@@ -75,6 +75,13 @@ pub struct Stats {
     pub plugins_used: BTreeSet<String>,
     /// Skill bodies loaded into context, in order, with their version hash.
     pub skill_loads: Vec<SkillLoad>,
+    /// When each model call started (parallel to `usage`), for per-turn measurements.
+    pub call_ts: Vec<f64>,
+    /// Real user prompts: (time, whether it was an interruption). They end a turn.
+    pub prompts: Vec<(f64, bool)>,
+    /// When each tool call was made, and when a tool result came back as an error.
+    pub tool_ts: Vec<f64>,
+    pub error_ts: Vec<f64>,
     pub agents: Vec<Stats>,
     pub cost: f64,
     pub unpriced: i64,
@@ -190,6 +197,23 @@ fn usage_of(u: &Value, model: &Value) -> Usage {
     }
 }
 
+/// The text of a real user prompt: not a meta message, a tool result or a `<command>` wrapper.
+fn prompt_text<'a>(r: &Value, c: Option<&'a Value>) -> Option<&'a str> {
+    if truthy_opt(get(r, "isMeta")) {
+        return None;
+    }
+    let text = match c? {
+        Value::String(t) => t.as_str(),
+        Value::Array(blocks) => blocks.iter().find_map(|b| {
+            (get(b, "type").and_then(Value::as_str) == Some("text"))
+                .then(|| get(b, "text").and_then(Value::as_str))
+                .flatten()
+        })?,
+        _ => return None,
+    };
+    (!py::lstrip(text).starts_with('<')).then_some(text)
+}
+
 type SkillCalls = IndexMap<String, (String, String, Option<String>)>;
 
 /// The Skill call an isMeta message belongs to, by its sourceToolUseID.
@@ -285,7 +309,12 @@ pub fn parse(path: &str, since: f64) -> Stats {
                         && u.is_object()
                     {
                         let model = get(m, "model").unwrap_or(&Value::Null);
-                        s.usage.insert(py::value_key(Some(id)), usage_of(u, model));
+                        if s.usage
+                            .insert(py::value_key(Some(id)), usage_of(u, model))
+                            .is_none()
+                        {
+                            s.call_ts.push(tt);
+                        }
                     }
                     let content = get_truthy(m, "content").and_then(Value::as_array);
                     for b in content.into_iter().flatten() {
@@ -314,6 +343,7 @@ pub fn parse(path: &str, since: f64) -> Stats {
                             s.plugins_used.insert(format!("mcp:{server}"));
                         }
                         s.ntools += 1;
+                        s.tool_ts.push(tt);
                         s.tools.add(&key, 1);
                         let k = est(py::dumps_len(&inp));
                         s.tool_tok.add(&key, k);
@@ -323,6 +353,10 @@ pub fn parse(path: &str, since: f64) -> Stats {
                 }
                 "user" => {
                     let c = get(m, "content");
+                    if let Some(text) = prompt_text(&r, c) {
+                        s.prompts
+                            .push((tt, text.starts_with("[Request interrupted by user")));
+                    }
                     if let Some(Value::String(c)) = c {
                         if s.first.is_none() && !py::lstrip(c).starts_with('<') {
                             s.first = Some(c.clone());
@@ -348,6 +382,9 @@ pub fn parse(path: &str, since: f64) -> Stats {
                                 .unwrap_or_else(|| ("?".into(), empty.clone()));
                             let default = Value::String(String::new());
                             let k = rsize(get(b, "content").unwrap_or(&default));
+                            if truthy_opt(get(b, "is_error")) {
+                                s.error_ts.push(tt);
+                            }
                             s.tool_tok.add(&key, k);
                             loads.push((s.usage.len(), false, key.clone(), k));
                             let fp = if key == "Read" {
