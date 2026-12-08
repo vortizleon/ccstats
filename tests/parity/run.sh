@@ -62,6 +62,9 @@ EOF
     chmod 755 "$home/fakebin/codex"
 done
 
+# Every case runs with CCSTATS_PLAN=api: the API footer layout is the one the Python script has
+# (the fixtures' payloads carry rate limits, which would select the subscription layout).
+# The Python script ignores the variable.
 # run <case> <stdin-file|-> <env...> -- <args...>
 run() {
     name="$1"; input="$2"; shift 2
@@ -75,7 +78,7 @@ run() {
         [ "$input" != "-" ] && stdin_file="$(eval echo "$input")"
         # shellcheck disable=SC2086
         (cd "$home" && env -i PATH="$home/fakebin:$home/pybin:/usr/bin:/bin" HOME="$home" \
-            CODEX_HOME="$home/codex-a" PI_CODING_AGENT_DIR="$home/pi-agent" TZ="${TZ:-}" \
+            CODEX_HOME="$home/codex-a" PI_CODING_AGENT_DIR="$home/pi-agent" TZ="${TZ:-}" CCSTATS_PLAN=api \
             $(eval echo $envs) "${CCSTATS:-$home/bin/ccstats}" "$@" <"$stdin_file" >"$out.stdout" 2>"$out.stderr")
         echo "rc=$?" >>"$out.stdout"
         # paths differ only by the side's HOME

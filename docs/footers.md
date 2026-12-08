@@ -23,6 +23,34 @@ The footer also works as the report's sensor. Some fields exist only in the live
 
 The next prompt's cost uses Claude Code's own `recache_tokens_if_cold` when the payload has it, and otherwise the last call's tokens.
 
+### Subscription or API
+
+The footer is written for how you pay. **On a subscription**, a session costs nothing until you pass your limits, so the footer is about the limit:
+
+```
+[Opus 5.5 · medium] context 0% | 5h limit 42% (this session ~22%), full ~11:14 at this pace | cache 1h warm, 40m0s left
+context 268.6k · 210 model calls · 200 tool calls · top tools: Bash: sed 45×, Bash: grep 36×, Bash: python3 31× · $11.53 at API prices
+```
+
+- `this session ~22%`: the points of the five-hour limit used since this session first saw the current window. It's approximate: other sessions running at the same time count too.
+- `full ~11:14 at this pace`: when the limit would run out at the pace seen so far. It appears only after 10 minutes of history, and only when that's before the window resets.
+- Past the limit, with extra usage turned on, the first row says `extra usage: billed per token` instead.
+- A cold cache shows the tokens the next prompt re-writes, not dollars.
+- The second row shows what is using the limit (calls, the top three tools, agents). The cost appears only as a comparison.
+
+**With an API key**, every token is billed, and the footer shows the token breakdown and the cost as before.
+
+ccstats works out which one a session uses, first match wins:
+
+1. `CCSTATS_PLAN=subscription` or `CCSTATS_PLAN=api`.
+2. The payload has `rate_limits`: only subscriptions get them. Not every payload carries them, so a session that has had them once is remembered.
+3. What was decided earlier in the session.
+4. `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK` or `CLAUDE_CODE_USE_VERTEX` is set: API.
+5. `oauthAccount.billingType` in `~/.claude.json` names a subscription. Only that field and `hasExtraUsageEnabled` are read, once per session.
+6. Otherwise API.
+
+The decision and the rule that made it are saved in the session's snapshot (`plan`, `plan_from` in `~/.claude/cache/ccstats/live/<session>.json`), so you can check why the footer looks the way it does.
+
 ## pi
 
 `ccstats init pi` copies the footer to `~/.pi/agent/extensions/ccstats-footer.ts`. It shows the same two rows as the Claude Code footer. Restart pi to load it.

@@ -2,6 +2,7 @@
 //! and the repeat-command guard (--guard). All read a JSON payload on stdin.
 
 use crate::claude::sig;
+use crate::plan::{self, Plan, Window};
 use crate::prices;
 use crate::py::{self, get, get_truthy};
 use crate::state::{self, Call};
@@ -124,7 +125,24 @@ fn next_prompt_estimate(d: &Value, ttl: &str) -> Result<Option<(f64, f64)>, Stri
     Ok(Some((tokens, tokens * rate / 1e6)))
 }
 
+/// What the status line knows beyond the payload: the plan and the limit window.
+#[derive(Debug, Clone, Default)]
+pub struct Live {
+    pub plan: Plan,
+    /// Percentage points of the five-hour limit used since this session first saw the window.
+    pub share: Option<f64>,
+    /// When the five-hour limit would be full at the current pace, if before it resets.
+    pub full_at: Option<f64>,
+    /// Usage past the limits is billed per token.
+    pub extra_usage: bool,
+}
+
+#[cfg(test)]
 pub fn claude_footer_header(d: &Value) -> Result<String, String> {
+    claude_footer_header_with(d, &Live::default())
+}
+
+pub fn claude_footer_header_with(d: &Value, live: &Live) -> Result<String, String> {
     let empty = json!({});
     let model = get_truthy(d, "model").unwrap_or(&empty);
     let model_name = get_truthy(model, "display_name")
@@ -151,6 +169,16 @@ pub fn claude_footer_header(d: &Value) -> Result<String, String> {
     {
         let pct = py_int(v)?;
         let mut f = format!("5h limit {pct}%");
+        if live.plan == Plan::Subscription {
+            if let Some(share) = live.share.filter(|s| *s >= 1.0) {
+                f.push_str(&format!(" (this session ~{share:.0}%)"));
+            }
+            if pct >= 100 && live.extra_usage {
+                f.push_str(", extra usage: billed per token");
+            } else if let Some(at) = live.full_at {
+                f.push_str(&format!(", full ~{} at this pace", clock(at)));
+            }
+        }
         if pct >= RESET_TIME_FROM
             && let Some(at) = five.and_then(|f| get(f, "resets_at")).and_then(py::num)
         {
@@ -179,10 +207,15 @@ pub fn claude_footer_header(d: &Value) -> Result<String, String> {
         } else {
             fields.push(format!("cache {ttl} cold"));
             if let Some((tokens, dollars)) = next_prompt_estimate(d, &ttl)? {
-                fields.push(format!(
-                    "next prompt ~${dollars:.2} (re-writes {} tokens)",
-                    h(tokens)
-                ));
+                // On a subscription the re-write costs limit, not money: show the tokens.
+                fields.push(if live.plan == Plan::Subscription {
+                    format!("next prompt re-writes {} tokens", h(tokens))
+                } else {
+                    format!(
+                        "next prompt ~${dollars:.2} (re-writes {} tokens)",
+                        h(tokens)
+                    )
+                });
             }
         }
     }
@@ -234,6 +267,70 @@ fn rows_cost(calls: &[Call]) -> f64 {
     total
 }
 
+/// Work out the plan and the five-hour window for this session, and save them with the rest of
+/// the live snapshot. Never fails: without a snapshot the footer falls back to the API layout.
+fn live_state(d: &Value) -> Live {
+    let session = get_truthy(d, "session_id").map(py::py_str);
+    let prev = session.as_deref().and_then(crate::live::read);
+    let mut acct: Option<Option<plan::Account>> = None;
+    let mut read_account = || *acct.get_or_insert_with(plan::account);
+    let det = plan::detect(
+        d,
+        prev.as_ref(),
+        &|k| std::env::var(k).ok(),
+        &mut read_account,
+    );
+    let mut live = Live {
+        plan: det.plan,
+        ..Live::default()
+    };
+    let mut extra = serde_json::Map::new();
+    extra.insert("plan".into(), json!(det.plan.name()));
+    extra.insert("plan_from".into(), json!(det.from));
+
+    if det.plan == Plan::Subscription {
+        // Whether usage past the limits is billed: from the account, read once per session.
+        live.extra_usage = match prev.as_ref().and_then(|p| get(p, "extra_usage")) {
+            Some(v) => v.as_bool() == Some(true),
+            None => read_account().is_some_and(|a| a.extra_usage),
+        };
+        extra.insert("extra_usage".into(), json!(live.extra_usage));
+
+        let five = get_truthy(d, "rate_limits").and_then(|r| get_truthy(r, "five_hour"));
+        let pct = five
+            .and_then(|f| get(f, "used_percentage"))
+            .and_then(py::num);
+        let resets = five.and_then(|f| get(f, "resets_at")).and_then(py::num);
+        let prev_window = prev.as_ref().and_then(|p| get(p, "window")).and_then(|w| {
+            Some(Window {
+                resets_at: py::num(get(w, "resets_at")?)?,
+                t0: py::num(get(w, "t0")?)?,
+                p0: py::num(get(w, "p0")?)?,
+            })
+        });
+        let now = util::now();
+        let w = match (pct, resets) {
+            (Some(pct), Some(resets)) => {
+                let w = plan::window(prev_window, resets, pct, now);
+                live.share = Some(plan::session_share(&w, pct));
+                live.full_at = plan::full_at(&w, pct, now);
+                Some(w)
+            }
+            // This payload has no limits: keep the window seen before.
+            _ => prev_window,
+        };
+        if let Some(w) = w {
+            extra.insert(
+                "window".into(),
+                json!({"resets_at": w.resets_at, "t0": w.t0, "p0": w.p0}),
+            );
+        }
+    }
+    // A failure here must not cost the user their status line, so it is ignored.
+    let _ = crate::live::save(d, prev.as_ref(), extra);
+    live
+}
+
 /// The usage row, optionally preceded by the Claude Code header row.
 pub fn statusline(include_header: bool) -> Result<(), String> {
     util::use_color(!util::no_color_env());
@@ -245,9 +342,9 @@ pub fn statusline(include_header: bool) -> Result<(), String> {
     std::fs::write(util::join(&cache, "last-statusline.json"), &raw).map_err(|e| e.to_string())?;
     // Fields only the live payload has, kept for the report. A failure here must not
     // cost the user their status line, so it is ignored.
-    let _ = crate::live::save(&d);
+    let live = live_state(&d);
     if include_header {
-        out(&claude_footer_header(&d)?);
+        out(&claude_footer_header_with(&d, &live)?);
     }
     let p = transcript_of(&d);
     if !exists(&p) {
@@ -303,6 +400,38 @@ pub fn statusline(include_header: bool) -> Result<(), String> {
             format!("{}~${est:.2}{}", green(), reset())
         }
     };
+    if live.plan == Plan::Subscription {
+        // On a subscription tokens cost nothing until the limits run out. What matters is what
+        // is using the limit: calls, tools and agents. The money figure is only a comparison.
+        let top: Vec<String> = tools
+            .most_common(3)
+            .into_iter()
+            .map(|(k, v)| format!("{k} {v}×"))
+            .collect();
+        let top = if top.is_empty() {
+            String::new()
+        } else {
+            format!("{sep}top tools: {}", top.join(", "))
+        };
+        let agents = match subs.len() {
+            0 => String::new(),
+            n => format!(
+                "{sep}{n} agent{} ({} tokens)",
+                if n == 1 { "" } else { "s" },
+                h(sa)
+            ),
+        };
+        out(&format!(
+            "{}context{} {}{sep}{} model calls{sep}{ntools} tool calls{top}{agents}{sep}{}{cost} at API prices{}",
+            bold(),
+            reset(),
+            h(lc),
+            calls.len(),
+            dim(),
+            reset(),
+        ));
+        return Ok(());
+    }
     out(&format!(
         "{}context{} {}{sep}{} model calls{sep}new input {}{sep}cache write {}{sep}cache read {}{sep}output {}{sep}{ntools} tool calls{topt}{sep}{} agents ({}){sep}{cost}",
         bold(),
@@ -424,6 +553,43 @@ mod tests {
             !claude_footer_header(&miss(now - 900))
                 .unwrap()
                 .contains("cache miss")
+        );
+    }
+
+    #[test]
+    fn subscription_header_shows_the_session_share_and_pace() {
+        let d = json!({"model": {"display_name": "Opus"},
+            "rate_limits": {"five_hour": {"used_percentage": 42, "resets_at": 0}}});
+        let sub = Live {
+            plan: Plan::Subscription,
+            share: Some(22.0),
+            full_at: Some(1_800_000_000.0),
+            extra_usage: false,
+        };
+        let line = claude_footer_header_with(&d, &sub).unwrap();
+        assert!(
+            line.starts_with("[Opus] context 0% | 5h limit 42% (this session ~22%), full ~"),
+            "{line}"
+        );
+        // the API layout ignores both
+        let api = Live {
+            plan: Plan::Api,
+            ..sub.clone()
+        };
+        assert_eq!(
+            claude_footer_header_with(&d, &api).unwrap(),
+            "[Opus] context 0% | 5h limit 42%"
+        );
+        // past the limit with extra usage on, the pace gives way to the billing warning
+        let over = json!({"rate_limits": {"five_hour": {"used_percentage": 100}}});
+        let billed = Live {
+            extra_usage: true,
+            ..sub
+        };
+        assert!(
+            claude_footer_header_with(&over, &billed)
+                .unwrap()
+                .contains("5h limit 100% (this session ~22%), extra usage: billed per token")
         );
     }
 
