@@ -8,6 +8,21 @@
 - The setup sets a five-second status-line refresh so the cache countdown updates while idle. Rerun `ccstats init claude` to add it to an existing ccstats footer. An existing refresh interval takes precedence.
 - To switch from a custom wrapper, run `ccstats init claude --replace`. Existing wrappers can still call `ccstats --statusline` for the usage row.
 
+### What goes in the footer, and what goes in the report
+
+The footer and the report answer different questions, so each field goes in one of them by a single test: **would it change what you do before your next prompt?**
+
+- **Footer, first row: act now.** Facts about this session at this moment that change your next move: the model and its settings, context, the cache countdown, the next prompt's cost, a limit you're about to hit, a cache miss that just happened. Fields appear only when they matter, so a normal session's row stays short:
+  - the effort level, and `fast` when fast mode is on: settings you change and forget;
+  - the five-hour limit's reset time from 80% used; the seven-day limit from 50%;
+  - `cache miss: <cause>` for five minutes after a miss, with the tokens it re-cached: why the last prompt cost more than it should have.
+- **Footer, second row: running totals** of this session. It's already full, so a new field there has to replace one.
+- **Report: anything that needs more than one session to mean something,** or that you act on by changing your setup instead of your next message: which sessions were expensive, which context gets re-read, how skill versions compare, the history of cache misses. A difference seen in one session at a glance would mislead you.
+
+The footer also works as the report's sensor. Some fields exist only in the live payload, never in the transcript (lines changed, model time, cache-miss causes), so the footer saves them for the report (see the README's *How it works*).
+
+The next prompt's cost uses Claude Code's own `recache_tokens_if_cold` when the payload has it, and otherwise the last call's tokens.
+
 ## pi
 
 `ccstats init pi` copies the footer to `~/.pi/agent/extensions/ccstats-footer.ts`. It shows the same two rows as the Claude Code footer. Restart pi to load it.
