@@ -67,6 +67,13 @@ fn run_init(rest: Vec<OsString>) -> ! {
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "skills") {
+        use clap::Parser;
+        let mut rest = vec![OsString::from("ccstats skills")];
+        rest.extend(args[2..].iter().cloned());
+        util::use_color(std::io::stdout().is_terminal() && !util::no_color_env());
+        finish(skills::run(skills::SkillsCli::parse_from(rest)));
+    }
     if args.get(1).is_some_and(|a| a == "init") {
         run_init(args[2..].to_vec());
     }
