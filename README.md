@@ -69,14 +69,14 @@ The `↳` row is a subagent: here, one Agent call cost almost as much as the ses
 The top sessions then get a breakdown of **what was loaded into context and what that cost over the rest of the session**:
 
 ```
-Context loaded
-SOURCE                                    LOADED~  RE-READ~
-─────────────────────────────────────────────────────────────────────
-(skill listing)                              5.0k    781.2k  ████████████
-(hook output) PreToolUse:Bash                7.5k    618.2k  █████████░░░
-(MCP instructions)                           1.1k    182.8k  ███░░░░░░░░░
-~/.claude/projects/.../memory/MEMORY.md        61      9.7k  ░░░░░░░░░░░░
-~/.claude/CLAUDE.md                             1       159  ░░░░░░░░░░░░
+Context loaded  loaded once, then re-read on every model call after it
+SOURCE                                    LOADED~  × CALLS  RE-READ~
+──────────────────────────────────────────────────────────────────────────────
+(skill list: names + descriptions)           5.0k     ×156    781.2k  ████████████
+(hook output) PreToolUse:Bash                7.5k      ×82    618.2k  █████████░░░
+(MCP instructions)                           1.1k     ×166    182.8k  ███░░░░░░░░░
+~/.claude/projects/.../memory/MEMORY.md        61     ×159      9.7k  ░░░░░░░░░░░░
+~/.claude/CLAUDE.md                             1     ×159       159  ░░░░░░░░░░░░
 
 Tools
 TOOL                   CALLS    IO~  RE-READ~
@@ -85,7 +85,9 @@ Bash: sed                 41  46.5k      4.6M  ███████████
 Bash: grep                32  23.2k      1.9M  █████████░░░
 ```
 
-`LOADED~` is how big something was. `RE-READ~` is that size times the model calls after it: what keeping it in context actually cost. A 5k skill listing that rides along for 150 calls is 780k tokens. This is where you find the instruction file, memory, MCP server or chatty hook worth trimming, and the tool whose output is filling your context.
+Read each row as `LOADED~ × CALLS = RE-READ~`. `LOADED~` is how big something was, `× CALLS` is how many model calls it rode along for (an average when it was loaded more than once, like hook output), and `RE-READ~` is the product: what keeping it in context actually cost. A 5k skill list that rides along for 156 calls is 780k tokens.
+
+The skill list is the name and one-line description of every skill you have installed. Claude Code puts it in context at the start of every session so the model knows which skills it can load. It's there whether or not a skill is ever used, so each installed skill costs its description on every call. Uninstalling skills or plugins you don't use is the way to shrink it. This is where you find the instruction file, memory, MCP server or chatty hook worth trimming, and the tool whose output is filling your context.
 
 Each session also lists the plugins that were available and the plugins and MCP servers actually used.
 

@@ -176,13 +176,13 @@ pub fn claude_footer_header_with(d: &Value, live: &Live) -> Result<String, Strin
             if pct >= 100 && live.extra_usage {
                 f.push_str(", extra usage: billed per token");
             } else if let Some(at) = live.full_at {
-                f.push_str(&format!(", full ~{} at this pace", clock(at)));
+                f.push_str(&format!(", full in ~{} at this pace", until(at)));
             }
         }
         if pct >= RESET_TIME_FROM
             && let Some(at) = five.and_then(|f| get(f, "resets_at")).and_then(py::num)
         {
-            f.push_str(&format!(", resets {}", clock(at)));
+            f.push_str(&format!(", resets in {}", until(at)));
         }
         fields.push(f);
     }
@@ -225,13 +225,15 @@ pub fn claude_footer_header_with(d: &Value, live: &Live) -> Result<String, Strin
     Ok(fields.join(" | "))
 }
 
-/// Local time of day for an epoch second, e.g. 14:05.
-fn clock(at: f64) -> String {
-    use chrono::TimeZone;
-    chrono::Local
-        .timestamp_opt(at as i64, 0)
-        .single()
-        .map_or_else(|| "?".into(), |t| t.format("%H:%M").to_string())
+/// Time from now until an epoch second, e.g. 40m or 1h20m. A duration needs no time zone,
+/// where a clock time ("resets 12:00") leaves you guessing whose 12:00 it is.
+fn until(at: f64) -> String {
+    let mins = ((at - util::now()) / 60.0).floor().max(0.0) as i64;
+    match mins {
+        0 => "<1m".into(),
+        1..60 => format!("{mins}m"),
+        _ => format!("{}h{:02}m", mins / 60, mins % 60),
+    }
 }
 
 /// A cache miss in the last few minutes, with its cause: the reason the last prompt cost more
@@ -521,14 +523,23 @@ mod tests {
             "[Opus · high] context 0% | 5h limit 40%"
         );
         let tight = json!({"model": {"display_name": "Opus"}, "fast_mode": true,
-            "rate_limits": {"five_hour": {"used_percentage": 85, "resets_at": 1_800_000_000},
+            "rate_limits": {"five_hour": {"used_percentage": 85, "resets_at": util::now() + 4830.0},
                             "seven_day": {"used_percentage": 50}}});
         let line = claude_footer_header(&tight).unwrap();
         assert!(
-            line.starts_with("[Opus · fast] context 0% | 5h limit 85%, resets "),
+            line.starts_with("[Opus · fast] context 0% | 5h limit 85%, resets in 1h20m | "),
             "{line}"
         );
         assert!(line.ends_with(" | 7d limit 50%"), "{line}");
+    }
+
+    #[test]
+    fn durations_until() {
+        let now = util::now();
+        assert_eq!(until(now - 5.0), "<1m");
+        assert_eq!(until(now + 30.0), "<1m");
+        assert_eq!(until(now + 59.0 * 60.0 + 30.0), "59m");
+        assert_eq!(until(now + 3.0 * 3600.0 + 5.0 * 60.0 + 30.0), "3h05m");
     }
 
     #[test]
@@ -563,12 +574,14 @@ mod tests {
         let sub = Live {
             plan: Plan::Subscription,
             share: Some(22.0),
-            full_at: Some(1_800_000_000.0),
+            full_at: Some(util::now() + 2430.0),
             extra_usage: false,
         };
         let line = claude_footer_header_with(&d, &sub).unwrap();
         assert!(
-            line.starts_with("[Opus] context 0% | 5h limit 42% (this session ~22%), full ~"),
+            line.starts_with(
+                "[Opus] context 0% | 5h limit 42% (this session ~22%), full in ~40m at this pace"
+            ),
             "{line}"
         );
         // the API layout ignores both
