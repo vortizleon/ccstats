@@ -33,3 +33,13 @@ sh tests/parity/run.sh            # or RUST_BIN=target/release/ccstats sh tests/
 ```
 
 It never touches your real `~/.claude`, `~/.codex` or `~/.pi`.
+
+### Intentional differences from the Python script
+
+The Rust binary matches the Python output byte for byte, except:
+
+- Help and usage text is always plain. Python 3.14's argparse colours it on a terminal and wraps it to the terminal width.
+- Errors that make Python print a traceback (invalid JSON on stdin, `CCSTATS_REPEAT_LIMIT` set to 0 or to a non-number) print one `ccstats: ...` line instead. The exit status is the same.
+- Error text that comes from the operating system or a JSON/TOML parser (for example, a broken `settings.json` or `config.toml` during `init`) is worded differently.
+- Malformed records that would crash the Python script (for example, a transcript line that is a JSON array, or a field of an unexpected type) are skipped or treated as empty.
+- When `ccstats-prices.toml` or `pi-footer.ts` is missing next to the binary, the built-in copy is used. Python treated a missing price file as "no prices".

@@ -1,39 +1,138 @@
 # ccstats
 
-Live status lines and local usage reports for Claude Code, Codex and pi.
+**See what your Claude Code session is costing you while it runs, and find out afterwards where the tokens went.**
 
-## Install and set up
+ccstats is a single Rust binary that adds a live usage footer to Claude Code (plus Codex and pi) and builds reports from the transcripts already on your disk. It runs offline: no account, no telemetry, no network calls.
 
-ccstats is a single Rust binary for macOS and Linux. It needs no Python at runtime.
+![Claude Code footer with a cold cache and the next prompt's cost](docs/statusline-next-prompt.png)
 
-Run the installer. It builds from source and copies `ccstats`, `ccstats-prices.toml` and `pi-footer.ts` into `~/.local/bin`:
+## Why
+
+Claude Code shows you a context percentage. What it doesn't show you:
+
+- **Whether the prompt cache is still warm.** Once the cache expires (after 5 idle minutes by default), your next prompt re-sends the whole context at the cache-write price. A 3-word follow-up can cost more than the long prompt before it.
+- **What the next prompt will cost** before you send it.
+- **What subagents are spending.** An Agent call can quietly burn more than the session that started it.
+- **Which context is re-read on every call.** A `CLAUDE.md`, a memory file, a skill listing, hook output or MCP instructions get loaded once and then paid for again on every model call that follows.
+- **Which sessions were expensive, and why.**
+
+ccstats answers each of these: live in the footer while you work, and in a report when you look back.
+
+## The live footer
+
+`ccstats init claude` sets up a two-row status line that refreshes every 5 seconds, even while you're idle:
+
+```
+[Sonnet 5.5] context 5% | cache 5m cold | next prompt ~$0.12 (re-writes 47.1k tokens)
+context 46.8k · 21 model calls · new input 52 · cache write 46.6k · cache read 801.5k · output 7.2k · 17 tool calls · top tool "Bash: for" (4×) · 0 agents (0) · $0.28
+```
+
+| Field | What it tells you |
+|---|---|
+| `cache 5m warm, 4m50s left` / `cache 5m cold` | The cache lifetime and a countdown while it's warm. Reply before it runs out and the next prompt reads the context from cache, at a fraction of the price. |
+| `next prompt ~$0.12 (re-writes 47.1k tokens)` | Shown once the cache is cold: the price of re-writing your context. It's the reason to `/compact` or `/clear` before you come back to a long session. |
+| `context 46.8k` | Tokens in the last request: what every new call carries. |
+| `cache write` / `cache read` / `new input` / `output` | Where the session's tokens went. Cache reads are cheap; cache writes are not. |
+| `top tool "Bash: for" (4×)` | The most-repeated tool call. Useful for spotting a loop. |
+| `2 agents (310.4k)` | Subagents started in this session and the tokens they used. |
+| `$0.28` | Session cost: Claude Code's own figure when it reports one, otherwise an estimate from list prices (`~$`). |
+
+The first row also shows the model, the context percentage and any five-hour rate limit Claude Code reports.
+
+| Cache warm | Cache cold |
+|---|---|
+| ![Footer with a warm prompt cache](docs/statusline-cache-warm.png) | ![Footer with a cold prompt cache](docs/statusline-cache-cold.png) |
+
+Optional: `ccstats init claude --guard` adds a hook that asks you before the same shell command runs for the 10th time in a session (`CCSTATS_REPEAT_LIMIT` changes the limit), which catches an agent stuck retrying.
+
+## Reports: where did the tokens go?
+
+`ccstats` reads the transcripts in `~/.claude/projects` and ranks your sessions by cost, subagents included:
+
+```
+$ ccstats --days 7 --top 1
+ccstats  last 7 d · 12 sessions · costs are estimates
+
+COST $75.82   INPUT 2.8k   CACHE WRITE 2.8M   CACHE READ 217.7M   OUTPUT 1.4M   MODEL CALLS 1,305   TOOL CALLS 1,313
+
+SESSION                                  COST  SHARE             CALLS  TOOLS  CACHE READ  OUTPUT
+───────────────────────────────────────────────────────────────────────────────────────────────────
+Settings page and PDF upload           $11.57  ██░░░░░░░░   15%    159    153       31.8M  157.0k
+Mobile sidebar and savings accounts    $11.43  ██░░░░░░░░   15%    186    195       34.1M  157.6k
+Rust rewrite planning                   $8.28  █░░░░░░░░░   11%    100     94        8.8M   60.4k
+  ↳ [general-purpose/opus] Rewrite c…   $7.89  █░░░░░░░░░   10%     58     70       10.9M  209.3k
+...
+```
+
+The `↳` row is a subagent: here, one Agent call cost almost as much as the session that started it.
+
+The top sessions then get a breakdown of **what was loaded into context and what that cost over the rest of the session**:
+
+```
+Context loaded
+SOURCE                                    LOADED~  RE-READ~
+─────────────────────────────────────────────────────────────────────
+(skill listing)                              5.0k    781.2k  ████████████
+(hook output) PreToolUse:Bash                7.5k    618.2k  █████████░░░
+(MCP instructions)                           1.1k    182.8k  ███░░░░░░░░░
+~/.claude/projects/.../memory/MEMORY.md        61      9.7k  ░░░░░░░░░░░░
+~/.claude/CLAUDE.md                             1       159  ░░░░░░░░░░░░
+
+Tools
+TOOL                   CALLS    IO~  RE-READ~
+───────────────────────────────────────────────────────────
+Bash: sed                 41  46.5k      4.6M  ████████████
+Bash: grep                32  23.2k      1.9M  █████████░░░
+```
+
+`LOADED~` is how big something was. `RE-READ~` is that size times the model calls after it: what keeping it in context actually cost. A 5k skill listing that rides along for 150 calls is 780k tokens. This is where you find the instruction file, memory, MCP server or chatty hook worth trimming, and the tool whose output is filling your context.
+
+Each session also lists the plugins that were available and the plugins and MCP servers actually used.
+
+```sh
+ccstats                         # help and examples
+ccstats --source claude         # Claude Code, last 24 hours
+ccstats --days 7 --top 0        # 7-day summary, no per-session breakdown
+ccstats --hours 3               # just the last 3 hours
+ccstats --session 0757          # one session by ID prefix, with its breakdown
+ccstats --rows 30               # longer breakdown tables
+ccstats --source codex          # Codex, last 24 hours
+ccstats --source pi             # pi, last 24 hours
+```
+
+Columns marked `~` are estimates (characters / 4). Set `NO_COLOR=1` to turn colours off.
+
+## Install
+
+macOS and Linux. The installer builds from source (it needs Rust 1.88+, a C linker, git and curl; see [Prerequisites](#prerequisites)) and puts `ccstats` in `~/.local/bin`:
 
 ```sh
 curl -fsSLo ccstats-install.sh https://raw.githubusercontent.com/vortizleon/ccstats/main/install.sh && sh ccstats-install.sh
 ccstats init
 ```
 
-Set `CCSTATS_BIN_DIR` to install somewhere else, or `CCSTATS_REF` to build a branch or tag. The installer needs the prerequisites below; it stops with a clear message if one is missing.
+`ccstats init` asks which client to set up: **Claude Code**, **Codex**, **pi**, or **Both** (Claude Code and Codex). Restart the client afterwards. You can also name it directly:
+
+```sh
+ccstats init claude          # add --guard for the repeat-command prompt
+ccstats init codex
+ccstats init both
+ccstats init pi
+```
+
+Setup keeps an existing custom status line unless you pass `--replace`. If you have your own wrapper script, call `ccstats --statusline` from it to get just the usage row. To update, rerun the installer.
+
+Set `CCSTATS_BIN_DIR` to install somewhere else, or `CCSTATS_REF` to build a branch or tag.
 
 ### Prerequisites
 
-Required on macOS and Linux:
-
 - **Rust 1.88 or newer**, with cargo. Install it with [rustup](https://rustup.rs): `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`, then open a new shell or run `. "$HOME/.cargo/env"`. Distribution packages are often too old, so prefer rustup. Check with `rustc --version`.
 - **A C linker.** macOS: `xcode-select --install`. Debian or Ubuntu: `sudo apt install build-essential`. Fedora: `sudo dnf install gcc`. Arch: `sudo pacman -S base-devel`.
-- **git** and **curl**. macOS has both after the command-line tools are installed. Linux: install them from your package manager if missing.
+- **git** and **curl**. macOS has both after the command-line tools are installed.
 
-Optional, depending on what you use:
-
-- **Claude Code** for the Claude Code footer and reports.
-- **Codex CLI 0.173 or newer** for the Codex footer. The footer needs a CLI with custom status-line support (tested on 0.173.0).
-- **pi** for the pi footer.
-
-Python is not needed to install or run ccstats. The parity tests in `tests/parity/` do need Python 3.13 or newer.
+Plus the clients you use: **Claude Code**, **Codex CLI 0.173 or newer** (it needs custom status-line support), or **pi**. Python is not needed.
 
 ### Manual install
-
-Install with cargo from a clone:
 
 ```sh
 git clone https://github.com/vortizleon/ccstats.git
@@ -53,88 +152,35 @@ install -m 644 pi-footer.ts "$HOME/.local/bin/pi-footer.ts"
 "$HOME/.local/bin/ccstats" init
 ```
 
-The binary reads `ccstats-prices.toml` and `pi-footer.ts` from its own directory (symlinks resolved), like the Python script did. When a file is not there, it uses the copy built into the binary, so `cargo install` works without extra files. To use edited prices, put your `ccstats-prices.toml` next to the binary or rebuild.
+The binary reads `ccstats-prices.toml` and `pi-footer.ts` from its own directory (symlinks resolved). When a file is missing there, it uses the copy built into the binary, so `cargo install` works without extra files.
 
-If you used the Python version before, rerun `ccstats init` for each client after installing. Footers that already point at a `ccstats` command are updated to the new path, and the statusline cache in `~/.claude/cache/ccstats` keeps working.
+Coming from the Python version? Rerun `ccstats init` for each client. Footers that already point at a `ccstats` command are updated to the new path, and the cache in `~/.claude/cache/ccstats` keeps working.
 
-Developing on ccstats? See [CONTRIBUTING.md](CONTRIBUTING.md).
+## Codex and pi
 
-### Python reference
+- **Codex**: `ccstats init codex` registers ccstats as the Codex CLI footer. It shows the model and context percentage, then a usage breakdown and the active permissions mode. `ccstats --statusline --source codex` prints a fuller summary of the current or latest thread: distinct tools, the top tool, and whether the last request hit the cache.
+- **pi**: `ccstats init pi` installs the same two-row footer as Claude Code as a pi extension. Reports read `~/.pi/agent/sessions`.
 
-The original Python script (`ccstats`, Python 3.13+) stays in this repository as the behavioural reference. `tests/parity/run.sh` runs both on the same fixtures and diffs every mode. Only contributors need it; installing ccstats never touches Python.
+Per-client details, including how `--replace` handles an existing footer, are in [docs/footers.md](docs/footers.md).
 
-The Rust binary matches the Python output byte for byte, with these intentional differences:
+## How it works
 
-- Help and usage text is always plain. Python 3.14's argparse colours it on a terminal and wraps it to the terminal width.
-- Errors that make Python print a traceback (invalid JSON on stdin, `CCSTATS_REPEAT_LIMIT` set to 0 or to a non-number) print one `ccstats: ...` line instead. The exit status is the same.
-- Error text that comes from the operating system or a JSON/TOML parser (for example, a broken `settings.json` or `config.toml` during `init`) is worded differently.
-- Malformed records that would crash the Python script (for example, a transcript line that is a JSON array, or a field of an unexpected type) are skipped or treated as empty.
-- When `ccstats-prices.toml` or `pi-footer.ts` is missing next to the binary, the built-in copy is used. Python treated a missing price file as "no prices".
+- **Live footer:** Claude Code pipes a JSON payload to `ccstats --claude-footer` on every refresh. ccstats reads the session transcript incrementally (a byte offset and running totals per session in `~/.claude/cache/ccstats/`), so it stays fast on long sessions.
+- **Reports** parse the JSONL transcripts that Claude Code, Codex and pi already write locally.
+- Nothing is uploaded. ccstats has no network code.
 
----
+## Costs and prices
 
-## Init
+Transcripts don't record cost, so ccstats estimates it (marked `~`) from token counts and the list prices in `ccstats-prices.toml`. Cache writes are priced at the 5-minute rate.
 
-Pick **Claude Code**, **Codex**, **pi**, or **Both**, then restart the selected clients. With `~/.local/bin` on your `PATH`, you can also select directly:
+- **This is not your bill.** On a subscription plan there is no per-token bill; read the figure as the API-equivalent cost, useful for comparing sessions.
+- Unknown models are left out and reported as unpriced, never guessed from a similar name.
+- The report warns when the price table's `last_verified` date is more than 60 days old.
 
-```sh
-ccstats init claude
-ccstats init codex
-ccstats init both
-ccstats init pi
-```
+To update prices, check the [current Claude prices](https://platform.claude.com/docs/en/about-claude/pricing), edit or add the matching `[models."..."]` table in `ccstats-prices.toml`, and set `last_verified` to today. The copy next to the binary takes precedence over the built-in one. Model names match exactly, or with a dated suffix (`-20251001`) or a `[1m]` tag removed, so a new model stays unpriced until you add it.
 
-Setup keeps existing custom footers unless you pass `--replace`. Add `--guard` to `init claude` or `init both` to prompt on repeated Claude Code shell commands. To update, rerun the installer or pull and repeat the manual install.
+pi models use the same price table, matched on the model id. The live Codex footer shows cost when Codex provides it.
 
-Details for each client footer are in [docs/footers.md](docs/footers.md).
+## Contributing
 
-The Claude Code setup points directly to ccstats. Its first row shows the model, context percentage, and any five-hour rate limit or prompt-cache expiry reported by Claude Code. The second row shows ccstats usage. To switch from a custom wrapper, run `ccstats init claude --replace`. Existing wrappers can still call `ccstats --statusline` for the usage row.
-
-### What it looks like
-
-The first row shows the time left while the prompt cache is warm.
-
-![Claude Code footer with a warm prompt cache](docs/statusline-cache-warm.png)
-
-After the cache expires, the first row shows it as cold.
-
-![Claude Code footer with a cold prompt cache](docs/statusline-cache-cold.png)
-
-With a cold cache, the first row also estimates what the next prompt costs, since the whole context is re-written to the cache. The estimate counts only the re-written context, not the next prompt's output or tool results.
-
-![Claude Code footer showing the next prompt cost](docs/statusline-next-prompt.png)
-
-## Usage
-
-```sh
-ccstats                                # help and examples
-ccstats --source claude                 # Claude Code, last 24 hours
-ccstats --source codex                  # Codex, last 24 hours
-ccstats --source codex --statusline      # current or latest Codex thread
-ccstats --source pi                     # pi, last 24 hours
-ccstats --days 7 --top 0                 # Claude Code summary
-```
-
-Report flags default to Claude Code. Use `--source codex` or `--source pi` to switch.
-
-pi reports read the session files under `~/.pi/agent/sessions`. Cost uses the same price table as Claude Code, matched on the model id, so a pi model needs an entry in `ccstats-prices.toml` to be priced. `--statusline`, `--guard` and `--claude-footer` do not apply to pi.
-
-The Codex footer shows the current model and context percentage above a usage breakdown, followed by the active permissions mode when available. New input excludes cache reads and writes. The `--statusline --source codex` command shows additional rollout details, including distinct tools, the top tool, and whether the last request hit the cache.
-
-Reports run offline. Claude Code report costs are estimates. The live Codex footer shows cost when the client provides it.
-
-## Cost estimates and prices
-
-Transcripts have no cost, so Claude Code report costs (marked `~`) multiply token counts by the list prices in `ccstats-prices.toml`. Edit that file to change prices; do not edit the source. The copy next to the binary takes precedence over the one built into it.
-
-- Unknown models are left out and reported as unpriced. They are never guessed from a similar name.
-- The report warns when `last_verified` is more than 60 days old.
-- These figures are not your bill. On a subscription plan there is no per-token bill, so the number is only an API-equivalent figure for comparing sessions.
-
-To update prices:
-
-1. Check the [current Claude prices](https://platform.claude.com/docs/en/about-claude/pricing).
-2. Edit the matching `[models."..."]` table in `ccstats-prices.toml`, or add a table for a new model.
-3. Set `last_verified` to today's date.
-
-Model names match exactly, or with a dated suffix (`-20251001`) or a `[1m]` tag removed. Nothing else is matched, so a new model such as `claude-opus-5-6` stays unpriced until you add it.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing and the parity harness against the original Python script.
