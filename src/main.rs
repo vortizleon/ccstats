@@ -6,6 +6,7 @@ mod codex;
 mod init;
 mod live;
 mod pi;
+mod plan;
 mod prices;
 mod py;
 mod state;

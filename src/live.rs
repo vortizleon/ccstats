@@ -33,7 +33,7 @@ fn path_for(session: &str) -> PathBuf {
     dir().join(format!("{session}.json"))
 }
 
-fn read(session: &str) -> Option<Value> {
+pub fn read(session: &str) -> Option<Value> {
     let bytes = std::fs::read(path_for(session)).ok()?;
     serde_json::from_slice::<Value>(&bytes)
         .ok()
@@ -44,7 +44,18 @@ fn read(session: &str) -> Option<Value> {
 ///
 /// The payload only names the latest miss (`last_miss_cause`, `last_miss_at`). A new
 /// `last_miss_at` means a new miss, so its cause is counted; otherwise the counts carry over.
+#[cfg(test)]
 pub fn snapshot(d: &Value, prev: Option<&Value>, now: f64) -> Value {
+    snapshot_with(d, prev, now, Map::new())
+}
+
+/// The snapshot, plus fields the status line worked out (the plan, the limit window).
+pub fn snapshot_with(
+    d: &Value,
+    prev: Option<&Value>,
+    now: f64,
+    extra: Map<String, Value>,
+) -> Value {
     let mut snap = Map::new();
     snap.insert("v".into(), json!(LIVE_VERSION));
     snap.insert("updated".into(), json!(now));
@@ -79,12 +90,13 @@ pub fn snapshot(d: &Value, prev: Option<&Value>, now: f64) -> Value {
         snap.insert("last_miss_at".into(), at.clone());
     }
     snap.insert("miss_causes".into(), Value::Object(causes));
+    snap.extend(extra);
     Value::Object(snap)
 }
 
 /// Save the snapshot for this payload's session. Written to a temporary file and renamed, so a
 /// report never reads half a file.
-pub fn save(d: &Value) -> std::io::Result<()> {
+pub fn save(d: &Value, prev: Option<&Value>, extra: Map<String, Value>) -> std::io::Result<()> {
     let Some(session) = get_truthy(d, "session_id").map(py::py_str) else {
         return Ok(());
     };
@@ -92,7 +104,7 @@ pub fn save(d: &Value) -> std::io::Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(dir())?;
-    let snap = snapshot(d, read(&session).as_ref(), util::now());
+    let snap = snapshot_with(d, prev, util::now(), extra);
     let path = path_for(&session);
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
     std::fs::write(
