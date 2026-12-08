@@ -9,6 +9,7 @@ mod pi;
 mod plan;
 mod prices;
 mod py;
+mod skills;
 mod state;
 mod statusline;
 mod util;
