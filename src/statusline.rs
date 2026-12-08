@@ -171,6 +171,9 @@ pub fn statusline(include_header: bool) -> Result<(), String> {
     std::fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
     // the payload, for checking fields
     std::fs::write(util::join(&cache, "last-statusline.json"), &raw).map_err(|e| e.to_string())?;
+    // Fields only the live payload has, kept for the report. A failure here must not
+    // cost the user their status line, so it is ignored.
+    let _ = crate::live::save(&d);
     if include_header {
         out(&claude_footer_header(&d)?);
     }

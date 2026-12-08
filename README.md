@@ -167,6 +167,7 @@ Per-client details, including how `--replace` handles an existing footer, are in
 
 - **Live footer:** Claude Code pipes a JSON payload to `ccstats --claude-footer` on every refresh. ccstats reads the session transcript incrementally (a byte offset and running totals per session in `~/.claude/cache/ccstats/`), so it stays fast on long sessions.
 - **Reports** parse the JSONL transcripts that Claude Code, Codex and pi already write locally.
+- **What only the footer sees** (lines added and removed, model time, Claude Code's own cost, prompt-cache misses and their causes, effort) isn't in the transcript. The footer saves the latest of it per session in `~/.claude/cache/ccstats/live/`, and the report shows it as a `live` line in the session breakdown.
 - Nothing is uploaded. ccstats has no network code.
 
 ## Costs and prices

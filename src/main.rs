@@ -4,6 +4,7 @@ mod claude;
 mod cli;
 mod codex;
 mod init;
+mod live;
 mod pi;
 mod prices;
 mod py;
